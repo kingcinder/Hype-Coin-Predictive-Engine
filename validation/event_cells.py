@@ -44,6 +44,7 @@ evidence for F1 where it exists («6.3).
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
@@ -1103,7 +1104,12 @@ def _entry_cells_from_core(
         ]
         if len(unc_rows) >= REPORT_FLOOR:
             unc_pred = np.array(
-                [r.p_event * r.expected_peak_gain_pct for r in unc_rows], dtype=float
+                [
+                    r.p_event * r.expected_peak_gain_pct
+                    for r in unc_rows
+                    if r.p_event is not None and r.expected_peak_gain_pct is not None
+                ],
+                dtype=float,
             )
             unc_act = np.array([r.actual_max_gain_pct for r in unc_rows], dtype=float)
             mae = float(np.mean(np.abs(unc_pred - unc_act)))
@@ -1423,14 +1429,17 @@ def evaluate_event_exit(
     ):
         value = float(stat(core.drawdown_avoided))
         baseline = float(stat(core.ladder_drawdown_avoided))
+        stat_fn: Callable[[list[float]], float] = lambda sample, s=stat: float(
+            s(np.array(sample, dtype=float))
+        )
         ci = bootstrap_ci(
             _asset_groups(episodes, core.drawdown_avoided),
-            lambda sample, s=stat: float(s(np.array(sample, dtype=float))),
+            stat_fn,
             n_boot=500,
         )
         base_ci = bootstrap_ci(
             _asset_groups(episodes, core.ladder_drawdown_avoided),
-            lambda sample, s=stat: float(s(np.array(sample, dtype=float))),
+            stat_fn,
             n_boot=500,
         )
         cells.append(
