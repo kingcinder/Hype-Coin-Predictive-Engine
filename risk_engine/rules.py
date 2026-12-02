@@ -74,13 +74,20 @@ def mask_unreliable_forecast(session, features: dict[str, float]) -> tuple[dict[
     # more than the legacy 24h one may.
     masked.pop("collapse_probability_24h", None)
     masked.pop("collapse_probability_event", None)
+    # The event-form scoring inputs come from the same forecast rows: a
+    # masked (uncalibrated) forecast must not drive the research_priority
+    # event-form delegation either — with the keys gone, compute_scores
+    # falls back to the v1 expression.
+    masked.pop("p_event", None)
+    masked.pop("expected_peak_gain_pct", None)
+    masked.pop("expected_hours_to_peak", None)
     record_health(
         session,
         component="risk_forecast_fallback",
         state="yellow",
         message=(
-            "collapse_probability_24h/collapse_probability_event masked "
-            "while forecast_calibration is red"
+            "collapse_probability_24h/collapse_probability_event and the "
+            "event-form scoring inputs masked while forecast_calibration is red"
         ),
         ts=utc_now(),
     )

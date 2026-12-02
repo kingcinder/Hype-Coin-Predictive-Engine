@@ -49,7 +49,20 @@ log = get_logger(__name__)
 # survival layer conditions on so hazards are phase-dependent. Missing
 # features at a label's decision time enter the matrix as 0.0 — never
 # fabricated.
-_LEAKAGE_FEATURES: frozenset[str] = frozenset({"collapse_probability_24h"})
+_LEAKAGE_FEATURES: frozenset[str] = frozenset(
+    {
+        "collapse_probability_24h",
+        # The event-form scoring inputs are forecast OUTPUTS (the v2
+        # forecaster's own p_event / gain / peak-time predictions),
+        # published as features only so compute_scores can delegate to
+        # the event priority form. A forecaster must never train on its
+        # own predictions, so they stay out of the training matrix —
+        # the same exclusion collapse_probability_24h has always had.
+        "p_event",
+        "expected_peak_gain_pct",
+        "expected_hours_to_peak",
+    }
+)
 FORECAST_FEATURE_NAMES: tuple[str, ...] = tuple(
     name for name in FEATURE_NAMES if name not in _LEAKAGE_FEATURES
 )

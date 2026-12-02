@@ -101,6 +101,46 @@ or `STATE.md` existed before 2026-09-09.
   recorded here when they exist — this entry claims none.
   `[verified 2026-12-02 against the worktree; live state not checked]`
 
+## EVENT BUILD — INTEGRATION LOG (successor owner, 2026-12-02)
+
+- **S19 consumers MERGED** (`event/s19-consumers` @ c71a6f9, clean merge):
+  denomination-aware read contract (`common/forecast_denomination.py`);
+  all consumers read v2 rows as event-denominated and v1 rows
+  byte-identically to before. Post-merge suites green on the merged
+  tree.
+- **S13 ADJUDICATED — NOT MERGED as-is.** Its `score_lead_time`
+  arithmetic is exact (identical to the foundation's event-form lead
+  map; composites 80.1888 / 27.6888 verified), but the branch applies
+  the log-scale term inside the PRIMARY `compute_scores` path for all
+  rows — that is the global reframe, amendment (2), pending Dither's
+  ruling. Under the design §3 delegation rule the v1 expression stays
+  unchanged for rows without event keys. The foundation's
+  `research_priority_event` already provides the same map under
+  delegation, so nothing is lost by holding the branch.
+- **S13 wiring contract CLOSED (integration commit).** The delegation
+  fires only when the feature dict carries `p_event` +
+  `expected_peak_gain_pct`; nothing published those keys, so the gain
+  term would have fallen back to the placeholder forever. The factory
+  now publishes `p_event` / `expected_peak_gain_pct` /
+  `expected_hours_to_peak` from the latest usable forecast row when —
+  and only when — it is event-denominated (S19's denomination
+  discipline; a v1 row's stored expected hours never surface under
+  these names). `ForecastView` gained `expected_peak_gain_pct`
+  (column, then details). The three keys are forecast OUTPUTS and are
+  excluded from `FORECAST_FEATURE_NAMES` via `_LEAKAGE_FEATURES` —
+  a forecaster never trains on its own predictions. A red
+  forecast-calibration mask now pops the three keys alongside the
+  collapse features, so an uncalibrated forecast cannot drive the
+  delegation. Tests: `tests/test_event_priority_wiring.py`.
+- **FLAGGED, not changed:** `collapse_probability_event` (S19) sits in
+  `FORECAST_FEATURE_NAMES` while `collapse_probability_24h` is
+  leakage-excluded. It is a prior forecaster's output of the same
+  family; whether it belongs in `_LEAKAGE_FEATURES` is an open
+  question for the record, left exactly as merged.
+- **S10 gate log ABSENT:** `/tmp/s10-targeted.log` no longer exists
+  (tmp cleared by the restarts). S10 remains HELD; its targeted-run
+  verdict must be produced before any merge of `event/s10-samples`.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`

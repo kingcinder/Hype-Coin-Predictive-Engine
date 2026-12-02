@@ -105,6 +105,20 @@ def extract_p_event(row: Any) -> float | None:
     return _as_float(_details(row).get("p_event"))
 
 
+def extract_expected_peak_gain_pct(row: Any) -> float | None:
+    """The predicted peak gain (a fraction) of an event-denominated row.
+
+    Read from the ``expected_peak_gain_pct`` column (migration 0044),
+    falling back to ``details["expected_peak_gain_pct"]`` — the same
+    attribute-then-details pattern as :func:`extract_p_event`. Legacy
+    24h rows carry neither and read as None.
+    """
+    value = _as_float(_get(row, "expected_peak_gain_pct"))
+    if value is not None:
+        return value
+    return _as_float(_details(row).get("expected_peak_gain_pct"))
+
+
 def extract_p_collapse(row: Any) -> float | None:
     """The collapse probability of a forecast row, in its own denomination."""
     value = _as_float(_get(row, "p_collapse_event"))
@@ -146,6 +160,10 @@ class ForecastView:
     #: Expected hours in the row's denomination (event span vs 24h window).
     expected_hours_to_peak: float | None
     expected_hours_to_collapse: float | None
+    #: Predicted peak gain as a fraction (event rows only; the event
+    #: forecaster's gain regressor output, None on legacy rows and on
+    #: event rows whose gain model was not fitted).
+    expected_peak_gain_pct: float | None = None
 
     @property
     def is_event(self) -> bool:
@@ -188,6 +206,7 @@ def view_forecast(row: Any) -> ForecastView | None:
         p_collapse=extract_p_collapse(row),
         expected_hours_to_peak=_as_float(_get(row, "expected_hours_to_peak")),
         expected_hours_to_collapse=_as_float(_get(row, "expected_hours_to_collapse")),
+        expected_peak_gain_pct=extract_expected_peak_gain_pct(row),
     )
 
 

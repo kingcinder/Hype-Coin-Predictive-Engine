@@ -614,6 +614,13 @@ class FeatureFactory:
         collapse_probability_event = (
             collapse_probability if collapse_denomination == DENOMINATION_EVENT else None
         )
+        # Event-form scoring inputs (design doc §3 delegation): published
+        # only when the latest usable forecast is a v2 event row, so the
+        # keys reach compute_scores exactly for the assets the event
+        # forecaster has scored — and for no one else.
+        event_p, event_peak_gain, event_hours_to_peak = self._forecast_event_inputs(
+            session, asset.id, decision_ts
+        )
         website_presence = self._url_evidenced_before(session, asset.website_url, decision_ts)
         github_presence = self._url_evidenced_before(session, asset.github_url, decision_ts)
 
@@ -758,6 +765,24 @@ class FeatureFactory:
                 collapse_probability_event,
                 1 if collapse_probability_event is not None else 0,
                 1.0 if collapse_probability_event is not None else 0.0,
+            ),
+            _feature(
+                "p_event",
+                event_p,
+                1 if event_p is not None else 0,
+                1.0 if event_p is not None else 0.0,
+            ),
+            _feature(
+                "expected_peak_gain_pct",
+                event_peak_gain,
+                1 if event_peak_gain is not None else 0,
+                1.0 if event_peak_gain is not None else 0.0,
+            ),
+            _feature(
+                "expected_hours_to_peak",
+                event_hours_to_peak,
+                1 if event_hours_to_peak is not None else 0,
+                1.0 if event_hours_to_peak is not None else 0.0,
             ),
             _feature(
                 "lifecycle_phase",
@@ -1631,6 +1656,33 @@ class FeatureFactory:
             states
         )
 
+    def _latest_forecast_row(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> models.Forecast | None:
+        """The latest usable forecast row for an asset at a decision time.
+
+        Shared by the forecast-derived feature readers. Ticket 1 (M2):
+        forecasts are written only inside training runs, so an unbounded
+        read carries a frozen probability forward indefinitely — past
+        the configured max-age bound the forecast is unknown and this
+        returns None.
+        """
+        row = session.scalar(
+            select(models.Forecast)
+            .where(
+                models.Forecast.asset_id == asset_id,
+                models.Forecast.decision_ts <= decision_ts,
+            )
+            .order_by(models.Forecast.decision_ts.desc())
+            .limit(1)
+        )
+        if not row:
+            return None
+        forecast_max_age = timedelta(seconds=get_settings().feature_forecast_max_age_seconds)
+        if ensure_utc(decision_ts) - ensure_utc(row.decision_ts) > forecast_max_age:
+            return None
+        return row
+
     def _forecast_probability(
         self, session: Session, asset_id: int, decision_ts: datetime
     ) -> tuple[float | None, str | None]:
@@ -1643,27 +1695,40 @@ class FeatureFactory:
         never fed back into the model as if it were a 24h probability.
         ``(None, None)`` when no usable forecast exists.
         """
-        row = session.scalar(
-            select(models.Forecast)
-            .where(
-                models.Forecast.asset_id == asset_id,
-                models.Forecast.decision_ts <= decision_ts,
-            )
-            .order_by(models.Forecast.decision_ts.desc())
-            .limit(1)
-        )
-        if not row:
-            return None, None
-        # Ticket 1 (M2): forecasts are written only inside training runs,
-        # so an unbounded read carries a frozen probability forward
-        # indefinitely. Past the configured bound the forecast is unknown.
-        forecast_max_age = timedelta(seconds=get_settings().feature_forecast_max_age_seconds)
-        if ensure_utc(decision_ts) - ensure_utc(row.decision_ts) > forecast_max_age:
+        row = self._latest_forecast_row(session, asset_id, decision_ts)
+        if row is None:
             return None, None
         view = view_forecast(row)
         if view is None or view.p_collapse is None:
             return None, None
         return float(view.p_collapse), view.denomination
+
+    def _forecast_event_inputs(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> tuple[float | None, float | None, float | None]:
+        """Latest forecast's event-form scoring inputs.
+
+        Returns ``(p_event, expected_peak_gain_pct,
+        expected_hours_to_peak)`` from the latest usable forecast row
+        when — and only when — that row is event-denominated (v2).
+        These are the keys ``compute_scores`` delegates on (design doc
+        2026-12-02 §3): with them present, research_priority takes the
+        event form; without them the v1 expression is untouched.
+
+        Legacy v1 rows publish NONE of the three keys. In particular a
+        v1 row's stored ``expected_hours_to_peak`` must never surface
+        under this name: the v1 priority path reads a missing value as
+        the full 24h window (zero lead credit), and publishing a v1
+        phase-mean under the key would silently re-denominate it.
+        ``(None, None, None)`` when no usable event forecast exists.
+        """
+        row = self._latest_forecast_row(session, asset_id, decision_ts)
+        if row is None:
+            return None, None, None
+        view = view_forecast(row)
+        if view is None or not view.is_event:
+            return None, None, None
+        return view.p_event, view.expected_peak_gain_pct, view.expected_hours_to_peak
 
     def _recidivism_feature(
         self, session: Session, asset_id: int, decision_ts: datetime
