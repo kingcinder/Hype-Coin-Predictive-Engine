@@ -48,8 +48,11 @@ def test_retention_windows_derive_from_event_cap() -> None:
 
 
 def test_backtest_autopilot_forward_bound_is_event_cap() -> None:
+    # S17 renamed the setting to backtest_autopilot_event_cap_hours;
+    # the bound it names is still the event cap.
     settings = Settings(_env_file=None)
-    assert settings.backtest_autopilot_forward_hours == int(EVENT_CAP_HOURS)
+    assert settings.backtest_autopilot_event_cap_hours == int(EVENT_CAP_HOURS)
+    assert not hasattr(settings, "backtest_autopilot_forward_hours")
 
 
 def test_retention_windows_still_env_overridable(monkeypatch) -> None:
