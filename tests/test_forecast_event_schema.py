@@ -9,6 +9,7 @@ recorded censoring cap in p_event / p_collapse_event.
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -30,7 +31,7 @@ EVENT_CAP_HOURS = 1008.0
 
 
 @pytest.fixture()
-def session() -> Session:
+def session() -> Generator[Session, None, None]:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
@@ -148,9 +149,7 @@ def test_v1_and_v2_rows_coexist_and_stay_distinguishable(session: Session) -> No
     v1 = _write_v1(session, asset.id, T0)
     _write_v2(session, asset.id, T0)
     rows = list(
-        session.scalars(
-            select(models.Forecast).where(models.Forecast.asset_id == asset.id)
-        )
+        session.scalars(select(models.Forecast).where(models.Forecast.asset_id == asset.id))
     )
     assert len(rows) == 2
     by_version = {row.model_version: row for row in rows}
@@ -163,18 +162,12 @@ def test_v1_and_v2_rows_coexist_and_stay_distinguishable(session: Session) -> No
     _write_v2(session, asset.id, T0 + timedelta(hours=1))
     assert (
         session.scalar(
-            select(models.Forecast).where(
-                models.Forecast.model_version == "gbm-hist-v2-event"
-            )
+            select(models.Forecast).where(models.Forecast.model_version == "gbm-hist-v2-event")
         )
         is not None
     )
     count = len(
-        list(
-            session.scalars(
-                select(models.Forecast).where(models.Forecast.asset_id == asset.id)
-            )
-        )
+        list(session.scalars(select(models.Forecast).where(models.Forecast.asset_id == asset.id)))
     )
     assert count == 3
 
