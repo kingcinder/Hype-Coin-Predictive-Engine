@@ -340,6 +340,15 @@ or `STATE.md` existed before 2026-09-09.
   Per Task 0's rule, Task 15 may not be declared done on synthetic
   fixtures alone: the live run waits on the live DB (deployment /
   coverage-gate step). `[verified 2026-11-28]`
+- **Superseded framing (2026-12-02, event-based redesign):** the study
+  above measures episodes as the forward slice inside
+  `forecast_forward_hours` (24h) — that is a measurement of 24h
+  episodes, not of events. Under the event-based criterion (event =
+  the rise and its confirmed peak, 45 minutes to 4–5 weeks, 1008h
+  censoring cap), the episode is the label's full event span, and any
+  median-lead verdict from the 24h slice does not transfer. The
+  study's rerun semantics are tracked in the redesign (audit §7);
+  `exit_pacing_enabled` stays False until an event-span study passes.
 
 ## MISSION REFACTOR TASK 13 — SOCIAL-PRESENCE PRIOR — 2026-11-28
 
@@ -435,6 +444,16 @@ or `STATE.md` existed before 2026-09-09.
   run against the live DB after one full day of fixed-cadence collection;
   until it passes there, Tasks 2/4/5/7 report expected evaluable-n and may
   not be declared done on synthetic fixtures alone. `[verified 2026-11-28]`
+- **Superseded framing (2026-12-02, event-based redesign):** the density
+  rule and cadence fix above are stated in their 24h-window form
+  (≥⌈24h/6h⌉ snapshots in the 24h after a decision; re-fetch assets
+  with a forecast/score inside the last `forecast_forward_hours`).
+  Under the event-based criterion, evidence sufficiency is judged over
+  an *open event* — density around the event up to its resolution or
+  the 1008h censoring cap — and the snapshot stage tracks assets whose
+  events are still open, for up to the cap. The 24h forms remain the
+  live behavior until the redesign's label/coverage changes land;
+  they are not the criterion.
 
 ## THREE-SOURCE RECONCILIATION — 2026-11-28
 

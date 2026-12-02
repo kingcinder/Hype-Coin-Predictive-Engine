@@ -1,5 +1,18 @@
 # Hype-Coin Mission Refactor Implementation Plan
 
+> **SUPERSEDED CRITERION (2026-12-02, event-based redesign):** this plan
+> installed the 24h forward window (`forecast_forward_hours = 24`) as the
+> label/forecast horizon throughout, and its task text states that window
+> as the criterion in several places. That framing is RETIRED. The
+> criterion is now the EVENT: a qualifying rise and its confirmed peak on
+> whatever timescale it occurs — 45 minutes to 4–5 weeks — with the 1008h
+> cap as a censoring boundary (not a window) and time-to-peak as a
+> predicted quantity. Where the plan below states 24h as the horizon or
+> criterion, read it as the historical record of the 2026-11-28 design,
+> superseded by the event-based redesign; the plan's task structure and
+> mission framing otherwise stand. (Trailing-24h lookback features and
+> upstream `percent_change_24h` API fields are unrelated and unchanged.)
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Refactor the engine from a collapse-avoidance scorer into a two-front mission system — Front 1 (Entry / "New Moon") ranks coins by predicted forward gain before the rise; Front 2 (Exit / "Harvest") times exits near the executable peak — with continuous forward labels, point-in-time replay, and separate `entry_validated` / `exit_validated` gates replacing the single `scores_validated` flag.

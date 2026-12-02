@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
+from common.config import get_settings
 from forecast.labels import (
     LABEL_COLLAPSE,
     LABEL_IGNITION,
@@ -407,7 +408,16 @@ def test_dense_labels_commit_per_batch(session, monkeypatch) -> None:
     monkeypatch.setattr(session, "commit", _counting_commit)
 
     decision = T0 + timedelta(hours=71)
-    counts = generate_dense_labels(session, decision_ts=decision, forward_hours=24, commit_every=5)
+    # The window is the configured forward horizon, not a hardcoded
+    # 24h: this test pins commit batching, and its meaning must not
+    # silently couple to the denomination the event-based redesign
+    # retires (S20 horizon sweep, audit §11).
+    counts = generate_dense_labels(
+        session,
+        decision_ts=decision,
+        forward_hours=get_settings().forecast_forward_hours,
+        commit_every=5,
+    )
 
     assert counts["total_decision_points"] > 10
     # Per-label batch inside the grid plus the per-asset commit at the end.
