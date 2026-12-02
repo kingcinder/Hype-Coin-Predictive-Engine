@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backtest.runner import point_in_time_market_rows
-from common.config import get_settings
+from common.config import Settings, get_settings
 from common.logging import get_logger
 from common.time import ensure_utc, utc_now
 from forecast.harvest import HarvestPath, exit_window_feasible, harvest_path
@@ -737,4 +737,379 @@ def seed_labels_at_feature_timestamps(
             message=str(exc),
             error_count=1,
         )
+    return counts
+
+
+# ── Event labels (event-based forecasting, design 2026-12-02 §1/§2) ─────────
+#
+# Additive, version-separated layer beside the 24h labels above: the
+# prediction target is an EVENT (a qualifying rise to a confirmed peak)
+# on a variable timescale of 45 minutes to 4-5 weeks, not a fixed
+# window. The event cap is a censoring boundary, not a window: a point
+# unresolved at the cap (or at data end) is right-censored — written as
+# an explicit ``event_censored`` row, never as ``event_occurred="0"``.
+
+LABEL_EVENT_OCCURRED = "event_occurred"
+LABEL_EVENT_HOURS_TO_PEAK = "event_hours_to_peak"
+LABEL_EVENT_PEAK_GAIN = "event_peak_gain_pct"
+LABEL_EVENT_HOURS_TO_TROUGH = "event_hours_to_trough"
+LABEL_EVENT_POST_PEAK_DRAWDOWN = "event_post_peak_drawdown_pct"
+LABEL_EVENT_FORWARD_MAX_DRAWDOWN = "event_forward_max_drawdown_pct"
+LABEL_EVENT_COMPLETE = "event_complete"
+LABEL_EVENT_CENSORED = "event_censored"
+LABEL_EVENT_PEAK_BRACKET = "event_peak_bracket_hours"
+LABEL_EVENT_PEAK_INTERVAL_CENSORED = "event_peak_interval_censored"
+
+# Max tolerable unobserved gap for an EVENT no-event claim: a
+# qualifying rise that fully reversed inside a single <=24h gap is
+# the accepted residual risk; anything longer could hide an event.
+EVENT_EVIDENCE_MAX_GAP_HOURS = 24.0
+
+# A peak-collapse crossing is negated only by a recovery inside this
+# window — the same 4h window as forecast.harvest._COLLAPSE_RECOVERY_WINDOW.
+_EVENT_PEAK_RECOVERY_WINDOW = timedelta(hours=4)
+
+
+def event_evidence_sufficient(
+    timestamps: Iterable[datetime],
+    *,
+    start: datetime,
+    cap_hours: float,
+) -> bool:
+    """Whether forward snapshots earn an EVENT no-event claim.
+
+    For event semantics the question is not how many snapshots exist
+    but whether a +20% rise could have happened UNOBSERVED: that is a
+    GAP question, not a count question. ``timestamps`` are the forward
+    snapshot times in ``(start, start + cap_hours]``. Returns True iff
+    at least one snapshot exists, the first forward snapshot is at or
+    before ``start + EVENT_EVIDENCE_MAX_GAP_HOURS``, every consecutive
+    gap between forward snapshots is at most
+    ``EVENT_EVIDENCE_MAX_GAP_HOURS``, and the last forward snapshot is
+    at or after ``start + cap_hours - EVENT_EVIDENCE_MAX_GAP_HOURS``
+    (end coverage).
+
+    Rationale: a qualifying rise that fully reversed inside a single
+    <=24h unobserved gap is the accepted residual risk (documented,
+    chosen); anything longer could hide an entire event.
+
+    This gate applies ONLY to the no-event claim
+    (``event_occurred="0"``); observed events are never gated —
+    positives are their own evidence.
+    """
+    if cap_hours <= 0:
+        return False
+    start_utc = ensure_utc(start)
+    end = start_utc + timedelta(hours=cap_hours)
+    max_gap = timedelta(hours=EVENT_EVIDENCE_MAX_GAP_HOURS)
+    stamps = sorted(
+        ensure_utc(ts) for ts in timestamps if start_utc < ensure_utc(ts) <= end
+    )
+    if not stamps:
+        return False
+    if stamps[0] > start_utc + max_gap:
+        return False
+    if stamps[-1] < end - max_gap:
+        return False
+    return all(
+        later - earlier <= max_gap
+        for earlier, later in zip(stamps, stamps[1:], strict=False)
+    )
+
+
+def event_peak_confirmed(
+    points: list[tuple[datetime, float]],
+    *,
+    settings: Settings,
+) -> tuple[datetime, float] | None:
+    """The confirmed forward peak of a spot-price series, or ``None``.
+
+    Mirrors ``forecast.harvest._collapse_confirmed`` applied to the
+    spot-price series instead of the depth-weighted EV series: the
+    peak is the running forward maximum (earliest argmax), and it is
+    confirmed by the first subsequent fall of at least
+    ``harvest_collapse_drawdown_fraction`` from the peak that is NOT
+    followed, within 4h of the crossing, by a recovery to within
+    ``harvest_collapse_recovery_fraction`` of the peak. A crossing that
+    recovers inside 4h does not confirm; a later crossing that does
+    not recover does. Returns ``(peak_ts, peak_price)`` when confirmed.
+    """
+    if not points:
+        return None
+    norm = [(ensure_utc(ts), float(price)) for ts, price in sorted(points)]
+    peak_ts, peak_price = norm[0]
+    for ts, price in norm[1:]:
+        if price > peak_price:
+            peak_ts, peak_price = ts, price
+    peak_index = next(i for i, (_, price) in enumerate(norm) if price == peak_price)
+    cross_line = peak_price * (1.0 - settings.harvest_collapse_drawdown_fraction)
+    recovery_line = peak_price * (1.0 - settings.harvest_collapse_recovery_fraction)
+    for i in range(peak_index, len(norm)):
+        ts, price = norm[i]
+        if price > cross_line:
+            continue
+        recovered = any(
+            later_price >= recovery_line
+            for later_ts, later_price in norm[i + 1 :]
+            if later_ts <= ts + _EVENT_PEAK_RECOVERY_WINDOW
+        )
+        if not recovered:
+            return peak_ts, peak_price
+    return None
+
+
+def event_peak_bracket_hours(
+    points: list[tuple[datetime, float]],
+    *,
+    peak_ts: datetime,
+    start: datetime,
+    scan_end: datetime,
+) -> float:
+    """The width in hours of the interval the true peak lies in.
+
+    ``points`` are the forward rows around the peak print at
+    ``peak_ts``: the true peak lies in ``(ts_{k-1}, ts_{k+1})`` where
+    ``k`` is the peak print's index. For ``k == 0`` the decision time
+    ``start`` is the left bound; when the peak print is the last
+    forward row, ``scan_end`` is the right bound. The bracket is the
+    honest error bar on ``event_hours_to_peak``: on an hourly path
+    that value is only the argmax print time, and the true peak can
+    sit anywhere inside the bracket.
+    """
+    norm = sorted((ensure_utc(ts), price) for ts, price in points)
+    peak_utc = ensure_utc(peak_ts)
+    index = next((i for i, (ts, _) in enumerate(norm) if ts == peak_utc), None)
+    if index is not None:
+        left = norm[index - 1][0] if index > 0 else ensure_utc(start)
+        right = norm[index + 1][0] if index + 1 < len(norm) else ensure_utc(scan_end)
+    else:
+        earlier = [ts for ts, _ in norm if ts < peak_utc]
+        later = [ts for ts, _ in norm if ts > peak_utc]
+        left = earlier[-1] if earlier else ensure_utc(start)
+        right = later[0] if later else ensure_utc(scan_end)
+    return (right - left).total_seconds() / 3600.0
+
+
+def _delete_event_censored(session: Session, *, asset_id: int, ts: datetime) -> None:
+    """Remove the ``event_censored`` row for a point that has resolved:
+    on completion the censored row replaces itself with the completed
+    label set (design §1)."""
+    row = session.scalar(
+        select(models.Label).where(
+            models.Label.asset_id == asset_id,
+            models.Label.ts == ts,
+            models.Label.label_type == LABEL_EVENT_CENSORED,
+        )
+    )
+    if row is not None:
+        session.delete(row)
+        session.flush()
+
+
+def generate_event_labels(
+    session: Session,
+    decision_ts: datetime | None = None,
+) -> dict[str, int]:
+    """Generate event labels at every feature decision point.
+
+    Decision points are the distinct ``(Feature.asset_id,
+    Feature.decision_ts)`` pairs — the seed-labels convention — so
+    every event label sits where training features exist. The entry
+    price is the latest MarketSnapshot at-or-before ``t0`` with
+    ``observed_at <= decision_ts`` and price > 0 (seed-labels
+    convention); forward rows follow the
+    ``point_in_time_market_rows`` convention, ``t0 < ts <= t0 + cap``.
+
+    Per point, exactly one resolution state is written (design §1):
+
+    - completed event: qualifying rise (price >= entry *
+      (1 + forecast_ignition_threshold)) AND peak confirmed by
+      :func:`event_peak_confirmed` -> the full event label set with
+      ``event_complete="1"``, including ``event_peak_bracket_hours``
+      and ``event_peak_interval_censored`` (completed events only —
+      neither the no-event set nor censored points carry them);
+    - completed no-event: ``t0 + cap <= decision_ts``, no qualifying
+      rise, and ``event_evidence_sufficient`` over the whole cap ->
+      ``event_occurred="0"``, ``event_forward_max_drawdown_pct`` and
+      ``event_complete="1"``;
+    - censored (anything else): ONLY ``event_censored="1"``.
+
+    Peak-time precision: ``event_hours_to_peak`` on an hourly path
+    is the argmax print time; the true peak lies somewhere in the
+    interval between the prints either side of it.
+    ``event_peak_bracket_hours`` records the width of that interval
+    — the honest error bar on the peak time — and
+    ``event_peak_interval_censored`` is ``"1"`` iff the bracket
+    exceeds 1.0h (sub-hour precision NOT achieved). The flag lets
+    the forecaster/validation exclude or down-weight imprecise peak
+    times instead of training on [0,1h] noise as if it were signal:
+    a minute-accurate fast-lane peak (bracket of minutes) and an
+    hourly-path peak (bracket of ~2h) are no longer
+    indistinguishable.
+
+    On completion any ``event_censored`` row for the point is deleted.
+    Points already carrying ``event_complete="1"`` are skipped, so
+    re-runs are idempotent.
+
+    Returns a counts dict of DECISION POINTS by outcome (not rows
+    written): ``completed_events``, ``completed_no_events``,
+    ``censored`` and ``skipped_existing_complete``.
+    """
+    settings = get_settings()
+    # Strip timezone for SQLite compatibility, as in
+    # seed_labels_at_feature_timestamps: SQLite stores naive datetimes
+    # and comparing aware vs naive silently returns no results.
+    decision_utc = ensure_utc(decision_ts or utc_now())
+    decision_naive = decision_utc.replace(tzinfo=None)
+    cap = timedelta(hours=settings.forecast_event_cap_hours)
+    source = f"event-labels:{settings.forecast_event_model_version}"
+    counts = {
+        "completed_events": 0,
+        "completed_no_events": 0,
+        "censored": 0,
+        "skipped_existing_complete": 0,
+    }
+
+    feature_rows = session.execute(
+        select(models.Feature.asset_id, models.Feature.decision_ts).distinct()
+    ).all()
+
+    for asset_id_raw, feature_ts in feature_rows:
+        asset_id = int(asset_id_raw)
+        t0_utc = ensure_utc(feature_ts)
+        t0_naive = t0_utc.replace(tzinfo=None)
+
+        existing_complete = session.scalar(
+            select(models.Label).where(
+                models.Label.asset_id == asset_id,
+                models.Label.ts == t0_naive,
+                models.Label.label_type == LABEL_EVENT_COMPLETE,
+                models.Label.label_value == "1",
+            )
+        )
+        if existing_complete is not None:
+            counts["skipped_existing_complete"] += 1
+            continue
+
+        # Entry price: latest snapshot at-or-before t0, gated on
+        # observed_at <= decision_ts (seed-labels convention).
+        entry_snap = session.scalar(
+            select(models.MarketSnapshot)
+            .join(models.Pair, models.Pair.id == models.MarketSnapshot.pair_id)
+            .where(
+                models.Pair.base_asset_id == asset_id,
+                models.MarketSnapshot.ts <= t0_naive,
+                models.MarketSnapshot.observed_at <= decision_naive,
+                models.MarketSnapshot.price_usd.is_not(None),
+                models.MarketSnapshot.price_usd > 0,
+            )
+            .order_by(models.MarketSnapshot.ts.desc())
+            .limit(1)
+        )
+        if entry_snap is None or entry_snap.price_usd is None or entry_snap.price_usd <= 0:
+            continue
+        entry_price = float(entry_snap.price_usd)
+
+        # Forward rows: point_in_time_market_rows convention (the
+        # asset's pairs, observed_at <= decision_ts, price > 0),
+        # restricted to t0 < ts <= t0 + cap.
+        all_rows = point_in_time_market_rows(session, asset_id=asset_id, decision_ts=decision_naive)
+        forward_points = sorted(
+            (ensure_utc(row.ts), float(row.price_usd))
+            for row in all_rows
+            if row.price_usd is not None
+            and row.price_usd > 0
+            and t0_naive < ensure_utc(row.ts).replace(tzinfo=None) <= t0_naive + cap
+        )
+        forward_max_drawdown = (
+            min(0.0, min(price for _, price in forward_points) / entry_price - 1.0)
+            if forward_points
+            else 0.0
+        )
+
+        qualifying = any(
+            price >= entry_price * (1.0 + settings.forecast_ignition_threshold)
+            for _, price in forward_points
+        )
+        confirmed = event_peak_confirmed(forward_points, settings=settings) if qualifying else None
+
+        if confirmed is not None:
+            peak_ts, peak_price = confirmed
+            post_peak = [(ts, price) for ts, price in forward_points if ts >= peak_ts]
+            trough_ts, trough_price = post_peak[0]
+            for ts, price in post_peak[1:]:
+                if price < trough_price:
+                    trough_ts, trough_price = ts, price
+            peak_bracket = event_peak_bracket_hours(
+                forward_points,
+                peak_ts=peak_ts,
+                start=t0_utc,
+                scan_end=min(t0_utc + cap, decision_utc),
+            )
+            specs: tuple[tuple[str, str], ...] = (
+                (LABEL_EVENT_OCCURRED, "1"),
+                (LABEL_EVENT_HOURS_TO_PEAK, f"{(peak_ts - t0_utc).total_seconds() / 3600.0:.6f}"),
+                (LABEL_EVENT_PEAK_BRACKET, f"{peak_bracket:.6f}"),
+                (LABEL_EVENT_PEAK_INTERVAL_CENSORED, "1" if peak_bracket > 1.0 else "0"),
+                (LABEL_EVENT_PEAK_GAIN, f"{peak_price / entry_price - 1.0:.6f}"),
+                (
+                    LABEL_EVENT_HOURS_TO_TROUGH,
+                    f"{(trough_ts - t0_utc).total_seconds() / 3600.0:.6f}",
+                ),
+                (LABEL_EVENT_POST_PEAK_DRAWDOWN, f"{trough_price / peak_price - 1.0:.6f}"),
+                (LABEL_EVENT_FORWARD_MAX_DRAWDOWN, f"{forward_max_drawdown:.6f}"),
+                (LABEL_EVENT_COMPLETE, "1"),
+            )
+            for label_type, label_value in specs:
+                upsert_label(
+                    session,
+                    asset_id=asset_id,
+                    ts=t0_naive,
+                    label_type=label_type,
+                    label_value=label_value,
+                    decision_ts=decision_naive,
+                    source=source,
+                )
+            _delete_event_censored(session, asset_id=asset_id, ts=t0_naive)
+            counts["completed_events"] += 1
+        elif (
+            not qualifying
+            and t0_utc + cap <= decision_utc
+            and event_evidence_sufficient(
+                [ts for ts, _ in forward_points],
+                start=t0_utc,
+                cap_hours=cap.total_seconds() / 3600.0,
+            )
+        ):
+            for label_type, label_value in (
+                (LABEL_EVENT_OCCURRED, "0"),
+                (LABEL_EVENT_FORWARD_MAX_DRAWDOWN, f"{forward_max_drawdown:.6f}"),
+                (LABEL_EVENT_COMPLETE, "1"),
+            ):
+                upsert_label(
+                    session,
+                    asset_id=asset_id,
+                    ts=t0_naive,
+                    label_type=label_type,
+                    label_value=label_value,
+                    decision_ts=decision_naive,
+                    source=source,
+                )
+            _delete_event_censored(session, asset_id=asset_id, ts=t0_naive)
+            counts["completed_no_events"] += 1
+        else:
+            # Right-censored: ONLY the censored row — never an
+            # event_occurred claim the data cannot yet support.
+            upsert_label(
+                session,
+                asset_id=asset_id,
+                ts=t0_naive,
+                label_type=LABEL_EVENT_CENSORED,
+                label_value="1",
+                decision_ts=decision_naive,
+                source=source,
+            )
+            counts["censored"] += 1
+
+    session.flush()
     return counts

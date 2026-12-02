@@ -400,6 +400,17 @@ class ForecastEngine:
             label_counts["total_decision_points"] = dense_counts.get("total_decision_points", 0)
         except Exception:  # noqa: BLE001 - dense labels are additive, never block training.
             pass
+        # Event-based labels (additive, version-separated): decision points
+        # resolved over the variable event horizon instead of the fixed 24h
+        # window. Failure-isolated like the passes above; the generator is
+        # imported lazily so its absence can never break v1 training.
+        event_label_counts: dict[str, Any] | None = None
+        try:
+            from forecast.labels import generate_event_labels
+
+            event_label_counts = generate_event_labels(session, decision_ts=decision_ts)
+        except Exception:  # noqa: BLE001 - event labels are additive, never block training.
+            pass
         samples = self._collect_samples(session, decision_ts)
         if len(samples) < self.settings.forecast_min_samples:
             record_health(
@@ -415,6 +426,11 @@ class ForecastEngine:
                 "status": "insufficient_data",
                 "samples": len(samples),
                 "labels": label_counts,
+                **(
+                    {"event_labels": event_label_counts}
+                    if event_label_counts is not None
+                    else {}
+                ),
             }
         model = self._train(session, samples, decision_ts)
         if model is None:
@@ -514,7 +530,7 @@ class ForecastEngine:
             real_test_samples=float(self._last_metrics.get("real_test_samples", 0.0)),
             settings=self.settings,
         )
-        return {
+        result: dict[str, Any] = {
             "status": "ok",
             "samples": len(samples),
             "forecasts": len(predicted),
@@ -522,6 +538,20 @@ class ForecastEngine:
             "metrics": dict(self._last_metrics),
             "calibration_gap": cal_gap,
         }
+        if event_label_counts is not None:
+            result["event_labels"] = event_label_counts
+        # Event-based forecaster (additive, failure-isolated): trains on the
+        # completed event labels generated above and writes v2-versioned
+        # Forecast rows alongside the v1 rows from this run.
+        try:
+            from forecast.event_engine import EventForecastEngine
+
+            result["event_forecast"] = EventForecastEngine().run(
+                session, decision_ts=decision_ts
+            )
+        except Exception:  # noqa: BLE001 - event forecasts never block v1.
+            pass
+        return result
 
     # ------------------------------------------------------------------ dataset
 

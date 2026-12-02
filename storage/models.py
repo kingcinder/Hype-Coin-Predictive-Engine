@@ -732,6 +732,11 @@ class Forecast(Base):
     p_collapse_24h: Mapped[float] = mapped_column(Float, nullable=False)
     expected_hours_to_peak: Mapped[float | None] = mapped_column(Float)
     expected_hours_to_collapse: Mapped[float | None] = mapped_column(Float)
+    # Event-based (v2) outputs, migration 0044: probability that the asset
+    # makes a qualifying rise within the event cap, and the regressor's
+    # expected peak gain for that event. Nullable — v1 rows leave them None.
+    p_event: Mapped[float | None] = mapped_column(Float)
+    expected_peak_gain_pct: Mapped[float | None] = mapped_column(Float)
     calibration_bucket: Mapped[str | None] = mapped_column(String(32))
     calibrated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)

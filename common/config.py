@@ -518,6 +518,9 @@ class Settings(BaseSettings):
     forecast_max_staleness_hours: float = 6.0
     forecast_collapse_threshold: float = -0.70
     forecast_min_samples: int = 30
+    forecast_event_cap_hours: int = 1008
+    forecast_event_model_version: str = "gbm-hist-v2-event"
+    forecast_event_min_samples: int = 30
     forecast_train_frequency_hours: int = 24
     forecast_drift_trailing_hours: int = 168
     forecast_drift_min_samples: int = 5
@@ -907,6 +910,18 @@ class Settings(BaseSettings):
         if primary and primary not in entries:
             entries.insert(0, primary)
         return entries
+
+    # ── Ingestion: sub-hourly fast lane (separate from the forecast block) ──
+    # Promoted assets are polled at minute cadence into market_snapshots so
+    # sub-hourly events (45-minute ignitions) are resolvable. See
+    # ingestion/fast_lane.py and docs section 7.
+    fast_lane_enabled: bool = True
+    fast_lane_poll_minutes: int = 5
+    fast_lane_max_assets: int = 100
+    fast_lane_quiet_demote_hours: float = 36.0
+    fast_lane_trigger_gain: float = 0.10
+    fast_lane_trigger_volume_multiple: float = 3.0
+    fast_lane_trigger_p_event: float = 0.5
 
     # ── UNCONFIRMED defaults - needs user approval ──────────────────────
     # These are paper-trading defaults; the human may change them before
