@@ -2,8 +2,9 @@
 
 The label programme presumes forward windows are actually observed: the
 density rule in ``forecast.labels.forward_evidence_sufficient`` needs
->= ceil(window / 6h) snapshots in the forward window (4 for 24h), one of
-them in the final quartile. These tests pin:
+>= ceil(window / 6h) snapshots in the forward window (4 at the 24h
+default; the count scales with the configured window), one of them in
+the final quartile. These tests pin:
 
 - coverage is judged per decision point with that same rule (no parallel,
   weaker definition),
@@ -15,6 +16,7 @@ them in the final quartile. These tests pin:
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -130,11 +132,33 @@ def _add_score(session, *, asset: models.Asset, decision_ts: datetime) -> None:
     session.commit()
 
 
+def _window_hours() -> float:
+    """The configured forward window the coverage rule is judged over.
+
+    24h at the default; under the event-based redesign the analogous
+    span is the 1008h censoring cap. The fixtures below derive their
+    snapshot layouts from this value so they keep testing the RULE
+    (density scales with the window) instead of pinning one
+    denomination of it (S20 horizon sweep, audit SS11).
+    """
+    return float(get_settings().forecast_forward_hours)
+
+
+def _density_meeting_offsets(window_h: float) -> list[float]:
+    """Snapshot offsets (hours after the decision) that MEET the
+    density rule for ``window_h``: exactly the minimum count, spread
+    across the window, with the last inside the final quartile."""
+    minimum = math.ceil(window_h / 6)
+    return [window_h * (i + 1) / (minimum + 1) for i in range(minimum)]
+
+
 def test_coverage_counts_density_with_the_label_rule(session):
-    # Asset A: decision at T0, snapshots at +1h, +7h, +13h, +20h
-    # (4 in window, one in the final quartile) -> meets density.
+    window_h = _window_hours()
+    min_count = math.ceil(window_h / 6)
+    # Asset A: decision at T0, the minimum snapshot count spread over
+    # the window with one in the final quartile -> meets density.
     # Asset B: decision at T0, snapshots at +1h, +2h, +3h
-    # (3 in window, none in the final quartile) -> does not.
+    # (below the minimum, none in the final quartile) -> does not.
     asset_a, pair_a = _seed_asset(
         session, address="TokenA111111111111111111111111111111", symbol="AAA"
     )
@@ -143,43 +167,52 @@ def test_coverage_counts_density_with_the_label_rule(session):
     )
     _add_forecast(session, asset=asset_a, decision_ts=T0)
     _add_score(session, asset=asset_b, decision_ts=T0)
-    for offset in (1, 7, 13, 20):
-        _add_snapshot(session, pair=pair_a, ts=T0 + offset * H)
+    for offset in _density_meeting_offsets(window_h):
+        _add_snapshot(session, pair=pair_a, ts=T0 + timedelta(hours=offset))
     for offset in (1, 2, 3):
         _add_snapshot(session, pair=pair_b, ts=T0 + offset * H)
 
-    report = snapshot_coverage(session, settings=get_settings(), as_of=T0 + 48 * H)
+    report = snapshot_coverage(
+        session, settings=get_settings(), as_of=T0 + timedelta(hours=2 * window_h)
+    )
 
     assert report.assets_measured == 2
     assert report.assets_meeting_density == 1
     assert report.pass_share == pytest.approx(0.5)
-    # Per-day density over the 48h measured span: A has 4 snapshots (2/day),
-    # B has 3 (1.5/day).
-    assert report.median_snapshots_per_asset_day == pytest.approx(1.75)
-    assert report.p10_snapshots_per_asset_day == pytest.approx(1.55)
+    # Per-day density over the measured span (two windows deep):
+    # A has min_count snapshots in scope, B has 3.
+    span_days = (2 * window_h) / 24
+    a_per_day = min_count / span_days
+    b_per_day = 3 / span_days
+    assert report.median_snapshots_per_asset_day == pytest.approx((a_per_day + b_per_day) / 2)
+    assert report.p10_snapshots_per_asset_day == pytest.approx(
+        b_per_day + 0.1 * (a_per_day - b_per_day)
+    )
 
 
 def test_coverage_ignores_snapshots_observed_after_as_of(session):
     # A snapshot backfilled with observed_at after as_of must not
     # retroactively make a thin window dense (point-in-time or it
     # didn't happen).
+    window_h = _window_hours()
     asset_a, pair_a = _seed_asset(
         session, address="TokenA111111111111111111111111111111", symbol="AAA"
     )
     asset_c, pair_c = _seed_asset(
         session, address="TokenC111111111111111111111111111111", symbol="CCC"
     )
-    as_of = T0 + 48 * H
+    as_of = T0 + timedelta(hours=2 * window_h)
     _add_forecast(session, asset=asset_a, decision_ts=T0)
     _add_forecast(session, asset=asset_c, decision_ts=T0)
-    for offset in (1, 7, 13, 20):
-        _add_snapshot(session, pair=pair_a, ts=T0 + offset * H)
+    offsets = _density_meeting_offsets(window_h)
+    for offset in offsets:
+        _add_snapshot(session, pair=pair_a, ts=T0 + timedelta(hours=offset))
     # Asset C has the same ts layout, but the final-quartile snapshot was
     # only observed after as_of: on ts alone it would pass, so a pass here
     # proves the observed_at filter is missing.
-    for offset in (1, 7, 13):
-        _add_snapshot(session, pair=pair_c, ts=T0 + offset * H)
-    _add_snapshot(session, pair=pair_c, ts=T0 + 20 * H, observed_at=as_of + H)
+    for offset in offsets[:-1]:
+        _add_snapshot(session, pair=pair_c, ts=T0 + timedelta(hours=offset))
+    _add_snapshot(session, pair=pair_c, ts=T0 + timedelta(hours=offsets[-1]), observed_at=as_of + H)
 
     report = snapshot_coverage(session, settings=get_settings(), as_of=as_of)
 
@@ -189,7 +222,9 @@ def test_coverage_ignores_snapshots_observed_after_as_of(session):
 
 
 def test_coverage_empty_scope_is_zero_not_error(session):
-    report = snapshot_coverage(session, settings=get_settings(), as_of=T0 + 48 * H)
+    report = snapshot_coverage(
+        session, settings=get_settings(), as_of=T0 + timedelta(hours=2 * _window_hours())
+    )
 
     assert report.assets_measured == 0
     assert report.assets_meeting_density == 0

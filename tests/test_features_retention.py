@@ -12,11 +12,22 @@ decision_ts) that exercises every rule and every prune case:
   unlabeled key, a resolving-band key with a future price, a resolving-band
   key without one, pending keys with entry prices, and two labelable keys
   past the resolving window with no labels yet -- one inside the mission
-  horizon (120h, kept by rule 6) and one beyond it (240h, pruned).
+  horizon (kept by rule 6) and one beyond it (pruned).
 - Asset B (pair with a single late snapshot): old/resolving/pending keys
   with no entry price, and pending keys with one.
 - Asset C (no pair, so no snapshots at all): only the latest-two rule can
   keep its rows.
+
+Denomination note (S20 horizon sweep): the settings fixture pins
+test-scale windows (pending 24h / resolving 72h) so the whole timeline
+fits in ~250h; those are the retention policy's own knobs, not the
+forecast horizon. The Rule 6 keys are the horizon-coupled part: they
+are DERIVED from the mission-horizon setting in ``_seed`` (inside =
+horizon - 48h, beyond = horizon + 72h), because under the event-based
+redesign the production mission horizon re-derives from the 1008h
+censoring cap (audit §1/§9) -- a slow event's key must stay the
+"inside" case when that happens, not silently become a prune case at
+hardcoded 120h/240h ages.
 """
 
 from __future__ import annotations
@@ -117,15 +128,24 @@ def _seed(engine):
                 created_at_source=T0 - 200 * H,
             )
             pairs[tag] = pair.id
+        # Rule 6 key ages, derived from the mission-horizon setting
+        # (the settings fixture does not override it, so this is the
+        # production default): one labelable key inside the horizon,
+        # one beyond it. Derived, not hardcoded, so the two cases
+        # track the production horizon when it re-derives from the
+        # event cap (see the module docstring's denomination note).
+        mission_horizon_h = int(Settings(_env_file=None).features_retention_mission_horizon_hours)
+        rule6_inside_h = mission_horizon_h - 48
+        rule6_beyond_h = mission_horizon_h + 72
         # Asset A: entry + future coverage across the timeline. The
-        # -250/-230 and -130/-110 pairs give the 240h-old and 120h-old
-        # feature keys below an entry price plus a forward price each,
-        # i.e. both keys are labelable in the seeder's sense.
+        # (beyond +/- 10h) and (inside +/- 10h) snapshot pairs give the
+        # two Rule 6 feature keys below an entry price plus a forward
+        # price each, i.e. both keys are labelable in the seeder's sense.
         for ts, price in (
-            (T0 - 250 * H, 0.0005),
-            (T0 - 230 * H, 0.0006),
-            (T0 - 130 * H, 0.0007),
-            (T0 - 110 * H, 0.0008),
+            (T0 - (rule6_beyond_h + 10) * H, 0.0005),
+            (T0 - (rule6_beyond_h - 10) * H, 0.0006),
+            (T0 - (rule6_inside_h + 10) * H, 0.0007),
+            (T0 - (rule6_inside_h - 10) * H, 0.0008),
             (T0 - 100 * H, 0.001),
             (T0 - 30 * H, 0.002),
             (T0 - 20 * H, 0.003),
@@ -186,8 +206,8 @@ def _seed(engine):
                 )
 
         # Asset A.
-        features(assets["A"], T0 - 240 * H)  # labelable, beyond mission horizon -> prune
-        features(assets["A"], T0 - 120 * H)  # labelable, no labels yet -> keep (rule 6)
+        features(assets["A"], T0 - rule6_beyond_h * H)  # labelable, beyond horizon -> prune
+        features(assets["A"], T0 - rule6_inside_h * H)  # labelable, no labels yet -> keep (rule 6)
         features(assets["A"], T0 - 100 * H)
         labels(assets["A"], T0 - 100 * H)  # labeled -> keep (rule 1)
         features(assets["A"], T0 - 90 * H)  # old, outside resolving -> prune
@@ -209,7 +229,7 @@ def _seed(engine):
         session.commit()
     a, b, c = assets["A"], assets["B"], assets["C"]
     keep = {
-        (a, T0 - 120 * H),
+        (a, T0 - rule6_inside_h * H),
         (a, T0 - 100 * H),
         (a, T0 - 30 * H),
         (a, T0 - 10 * H),
@@ -221,7 +241,7 @@ def _seed(engine):
         (c, T0 - 1 * H),
     }
     prune = {
-        (a, T0 - 240 * H),
+        (a, T0 - rule6_beyond_h * H),
         (a, T0 - 90 * H),
         (a, T0 - 60 * H),
         (b, T0 - 100 * H),
@@ -229,7 +249,13 @@ def _seed(engine):
         (b, T0 - 10 * H),
         (c, T0 - 100 * H),
     }
-    return {"keep": keep, "prune": prune, "assets": assets}
+    return {
+        "keep": keep,
+        "prune": prune,
+        "assets": assets,
+        "rule6_inside_h": rule6_inside_h,
+        "rule6_beyond_h": rule6_beyond_h,
+    }
 
 
 def _as_utc(ts: datetime) -> datetime:
@@ -251,8 +277,9 @@ def _count(engine) -> int:
 
 def test_prune_keeps_needed_rows_and_removes_only_prunable_ones(engine, settings):
     expected = _seed(engine)
-    # 51 rows: the seed gained two labelable keys for Rule 6 -- the 120h
-    # key survives by Rule 6 (mission horizon), the 240h key prunes.
+    # 51 rows: the seed gained two labelable keys for Rule 6 -- the
+    # inside-horizon key survives by Rule 6 (mission horizon), the
+    # beyond-horizon key prunes.
     assert _count(engine) == 51
 
     result = run_features_retention(engine, settings=settings)
@@ -307,7 +334,7 @@ def test_prune_keeps_latest_two_per_asset_even_without_prices(engine, settings):
 def test_prune_is_idempotent(engine, settings):
     _seed(engine)
     first = run_features_retention(engine, settings=settings)
-    assert first["rows_pruned"] == 21  # includes the beyond-horizon 240h key (Rule 6)
+    assert first["rows_pruned"] == 21  # includes the beyond-horizon key (Rule 6)
     second = run_features_retention(engine, settings=settings)
     assert second["rows_pruned"] == 0
     assert second["rows_before"] == second["rows_after"] == 30
@@ -317,7 +344,7 @@ def test_dry_run_deletes_nothing(engine, settings):
     _seed(engine)
     result = run_features_retention(engine, dry_run=True, settings=settings)
     assert result["dry_run"] is True
-    assert result["rows_pruned"] == 21  # would-be count (Rule 6 keeps the 120h key)
+    assert result["rows_pruned"] == 21  # would-be count (Rule 6 keeps the inside key)
     assert result["rows_before"] == result["rows_after"] == 51
     assert _count(engine) == 51
 
@@ -418,19 +445,20 @@ def test_empty_features_table_is_a_clean_noop(engine, settings):
 
 
 def test_prune_keeps_mission_label_keys_before_labels_exist(engine, settings):
-    # Feature key 120h old (past pending 24h + resolving 72h), entry +
-    # forward prices present, ZERO rows in labels for it. Under the old
-    # rules it prunes; under Rule 6 (mission horizon 168h) it must survive.
+    # Feature key inside the mission horizon (past pending 24h +
+    # resolving 72h), entry + forward prices present, ZERO rows in
+    # labels for it. Under the old rules it prunes; under Rule 6 it
+    # must survive.
     seeded = _seed(engine)
     run_features_retention(engine, settings=settings)
-    assert (seeded["assets"]["A"], T0 - 120 * H) in _keys(engine)
+    assert (seeded["assets"]["A"], T0 - seeded["rule6_inside_h"] * H) in _keys(engine)
 
 
 def test_prune_still_prunes_beyond_mission_horizon(engine, settings):
-    # Same labelable shape at 240h old: outside the 168h horizon, pruned.
+    # Same labelable shape beyond the mission horizon: pruned.
     seeded = _seed(engine)
     run_features_retention(engine, settings=settings)
-    assert (seeded["assets"]["A"], T0 - 240 * H) not in _keys(engine)
+    assert (seeded["assets"]["A"], T0 - seeded["rule6_beyond_h"] * H) not in _keys(engine)
 
 
 def test_mission_label_types_match_label_constants():

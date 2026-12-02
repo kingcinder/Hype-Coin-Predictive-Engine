@@ -9,6 +9,22 @@ gain, and lead time (hours to peak); collapse probability leaves the
 entry ranking and stays where it belongs — position management, via
 ``exit_risk``, whose formula is byte-for-byte unchanged (golden-pinned
 below).
+
+S20 horizon sweep (event-based redesign): the lead-time term the
+reframe originally pinned was LINEAR in the 24h forward window —
+``100 - hours * (100 / forecast_forward_hours)`` — so it hit zero at
+exactly 24h and every slower event (a 3-week build = 504h) scored
+identically zero lead-time credit. The event-based formula replaces
+it with a log scale over the mission's full timescale, 0.75h–1008h:
+
+    lead(h) = clamp(100 * (ln(1008) - ln(h)) / (ln(1008) - ln(0.75)))
+
+so credit falls linearly in log-hours (each doubling of the wait
+costs the same credit), a missing prediction still earns no credit,
+and the 0.45 / 0.30 / 0.25 weights are unchanged. The exact pins
+below are rewritten to this scale — they FAIL against the linear-term
+code until the scoring change lands, by design (audit §11: the
+expectations must be rewritten, not adjusted).
 """
 
 from __future__ import annotations
@@ -118,30 +134,54 @@ def test_p_ignition_falls_back_to_ignition_signal() -> None:
     # scoring/engine.py does not (yet) pass the persisted forecast's
     # p_ignition_24h / expected_hours_to_peak through the feature dict;
     # until it does, the factory's ignition_signal feature carries the
-    # ignition probability. 0.45*80 + 0.30*80 + 0.25*(100 - 3*100/24).
+    # ignition probability. 0.45*80 + 0.30*80 + 0.25*lead_log(3h),
+    # lead_log(3h) = 80.755014 on the 0.75h-1008h log scale.
     result = compute_scores(
         features(ignition_signal=0.8, expected_hours_to_peak=3.0),
         [],
     )
-    assert result.research_priority == pytest.approx(81.875)
+    assert result.research_priority == pytest.approx(80.188754)
 
 
 def test_persisted_forecast_wins_over_ignition_signal() -> None:
     # When both are present, p_ignition_24h is the forecast's number and
-    # wins: 0.45*10 + 0.30*10 + 0.25*(100 - 3*100/24).
+    # wins: 0.45*10 + 0.30*10 + 0.25*lead_log(3h) = 27.688754.
     result = compute_scores(
         features(p_ignition=0.1, ignition_signal=0.9, expected_hours_to_peak=3.0),
         [],
     )
-    assert result.research_priority == pytest.approx(29.375)
+    assert result.research_priority == pytest.approx(27.688754)
 
 
 def test_missing_hours_to_peak_earns_no_lead_time_credit() -> None:
     # No forecast -> no lead-time claim: the term contributes 0, exactly
-    # as if the peak were a full forward window away.
+    # as if the peak were at the 1008h censoring cap (lead_log(1008h)
+    # = 0 on the event timescale).
     # 0.45*80 + 0.30*80 + 0.
     result = compute_scores(features(p_ignition=0.8), [])
     assert result.research_priority == pytest.approx(60.0)
+
+
+def test_lead_time_credit_is_log_scaled_over_the_event_timescale() -> None:
+    # The event-based lead-time term: credit falls linearly in
+    # log-hours between the fastest mission event (0.75h -> full
+    # credit) and the censoring cap (1008h -> no credit). With
+    # p_ignition = 0 the priority is exactly 0.25 * lead.
+    def priority_at(hours: float) -> float:
+        return compute_scores(
+            features(p_ignition=0.0, expected_hours_to_peak=hours), []
+        ).research_priority
+
+    assert priority_at(0.75) == pytest.approx(25.0)
+    # Geometric midpoint of the span: sqrt(0.75 * 1008) ~= 27.4955h.
+    assert priority_at(27.495454) == pytest.approx(12.5)
+    assert priority_at(1008.0) == pytest.approx(0.0)
+    # The old linear term gave a 24h peak ZERO credit (it was the
+    # window edge); on the log scale it earns roughly half. And a
+    # 504h slow build still earns some credit, instead of the
+    # identical zero every post-24h event collapsed to.
+    assert priority_at(24.0) == pytest.approx(12.971884)
+    assert priority_at(504.0) > 0.0
 
 
 def test_drivers_explain_the_entry_rank() -> None:

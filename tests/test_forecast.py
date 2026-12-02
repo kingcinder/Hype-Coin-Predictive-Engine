@@ -208,6 +208,17 @@ def _drift_sample(asset_id: int, ts: datetime) -> Sample:
     return Sample(asset_id=asset_id, ts=ts, features={}, y_ignition=0, y_collapse=0)
 
 
+def _cadence_step(engine: ForecastEngine) -> timedelta:
+    """One retrain cadence, from the engine's own settings.
+
+    Drift fixtures space baseline samples one cadence apart; the
+    spacing follows ``forecast_train_frequency_hours`` instead of a
+    hardcoded 24h so the fixtures keep their meaning when the cadence
+    changes (S20 horizon sweep).
+    """
+    return timedelta(hours=engine.settings.forecast_train_frequency_hours)
+
+
 def _drift_engine() -> ForecastEngine:
     engine = ForecastEngine()
     engine.settings.forecast_drift_min_samples = 5
@@ -229,7 +240,7 @@ def test_drift_ok_when_performance_holds(session) -> None:
     probs = [0.95, 0.92, 0.9, 0.88] + [0.1] * 8
     labels = [1, 1, 1, 1] + [0] * 8
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24 * index))
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(engine) * index)
         for index in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=12 * index)) for index in range(12)]
@@ -252,7 +263,7 @@ def test_drift_detects_trailing_performance_loss(session) -> None:
     trailing_probs = [0.9, 0.85, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.08, 0.07]
     trailing_labels = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24 * index))
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(engine) * index)
         for index in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=12 * index)) for index in range(12)]
@@ -275,7 +286,7 @@ def test_drift_insufficient_trailing_samples(session) -> None:
     decision = datetime(2026, 5, 10, 0, tzinfo=UTC)
     cutoff = decision - timedelta(hours=168)
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24)) for _ in range(12)
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(engine)) for _ in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=1)) for _ in range(3)]
     result = engine._assess_drift(
@@ -294,7 +305,7 @@ def test_drift_persists_metrics_with_run(session) -> None:
     decision = datetime(2026, 5, 10, 0, tzinfo=UTC)
     cutoff = decision - timedelta(hours=168)
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24 * index))
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(seed) * index)
         for index in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=12 * index)) for index in range(12)]
@@ -310,9 +321,14 @@ def test_drift_persists_metrics_with_run(session) -> None:
 
 
 def test_forecast_training_cadence_uses_persisted_run(session) -> None:
+    # The cadence is a named test parameter, and the run's age is
+    # derived from it (one hour short of the cadence), so the test's
+    # meaning — not yet due, then due one hour later — does not
+    # hardcode a 23h/24h pair (S20 horizon sweep).
+    frequency_hours = 24
     settings = Settings(
         forecast_enabled=True,
-        forecast_train_frequency_hours=24,
+        forecast_train_frequency_hours=frequency_hours,
         forecast_model_version="cadence-test-v1",
     )
     now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
@@ -320,9 +336,9 @@ def test_forecast_training_cadence_uses_persisted_run(session) -> None:
 
     session.add(
         models.BacktestRun(
-            started_at=now - timedelta(hours=23),
+            started_at=now - timedelta(hours=frequency_hours - 1),
             cutoff_start=now - timedelta(days=2),
-            cutoff_end=now - timedelta(hours=23),
+            cutoff_end=now - timedelta(hours=frequency_hours - 1),
             config_json={},
             model_version="cadence-test-v1",
             status="completed",
@@ -620,10 +636,13 @@ def _split_samples(hours: int) -> list[Sample]:
 
 
 def test_training_split_purge_has_no_fallback() -> None:
-    """H21: when the 24h purge removes every test row, _training_split returns
-    None instead of silently restoring the unpurged (leaking) test rows."""
+    """H21: when the forward-horizon purge removes every test row,
+    _training_split returns None instead of silently restoring the
+    unpurged (leaking) test rows."""
     engine = ForecastEngine()
-    # 25 hourly samples: train ends at hour 17, purge needs ts >= 41.
+    # 25 hourly samples: train ends at hour 17, and the embargo (one
+    # forward horizon past the last train row) pushes the first
+    # survivable test ts beyond the end of the series.
     assert engine._training_split(_split_samples(25)) is None
 
 
@@ -634,8 +653,14 @@ def test_training_split_keeps_purged_test_rows() -> None:
     assert split is not None
     train, test = split
     assert len(train) == 70
-    # Every kept test row sits a full forward horizon past the last train row.
-    assert all(s.ts >= train[-1].ts + timedelta(hours=24) for s in test)
+    # Every kept test row sits a full forward horizon past the last
+    # train row. The span comes from the engine's settings, never a
+    # hardcoded denomination: under event-based labels the embargo
+    # becomes each train sample's actual event span (audit §3) and
+    # this assertion must be re-derived with it — what it must never
+    # do is pin a window the production split no longer uses.
+    forward = timedelta(hours=engine.settings.forecast_forward_hours)
+    assert all(s.ts >= train[-1].ts + forward for s in test)
     assert test
     # And the embargoed rows are genuinely excluded from both sides.
     assert len(train) + len(test) < 100
