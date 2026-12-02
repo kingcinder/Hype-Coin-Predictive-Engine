@@ -198,9 +198,17 @@ def test_forward_price_at_plus_72h_keeps_row(engine, settings):
 def test_guard_reads_cap_from_settings_not_hardcoded(engine, settings):
     # With a 200h cap configured, the 500h and 300h points are beyond
     # the horizon and prune -- proving the guard follows
-    # forecast_event_cap_hours rather than a hard-coded 1008.
+    # forecast_event_cap_hours rather than a hard-coded 1008. The
+    # mission horizon is pinned to the same 200h: Rule 6's effective
+    # horizon is max(mission, cap) by design, and the production
+    # mission default (1056h) would otherwise dominate the small cap.
     asset_id = _seed(engine)
-    small_cap = settings.model_copy(update={"forecast_event_cap_hours": 200})
+    small_cap = settings.model_copy(
+        update={
+            "forecast_event_cap_hours": 200,
+            "features_retention_mission_horizon_hours": 200.0,
+        }
+    )
     result = run_features_retention(engine, settings=small_cap)
     assert result.get("error") is None
     remaining = _keys(engine, asset_id)

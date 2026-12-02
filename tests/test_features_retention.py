@@ -77,6 +77,7 @@ def settings() -> Settings:
         features_retention_max_rows_per_pass=0,
         features_retention_batch_size=1000,
         forecast_forward_hours=24,
+        forecast_event_cap_hours=24,
     )
 
 
@@ -466,3 +467,196 @@ def test_mission_label_types_match_label_constants():
     # the Task 17 exit-window constants must carry exactly the pinned
     # strings Rule 6 protects.
     assert defined <= named
+
+
+# ---------------------------------------------------------------------------
+# Event-horizon retention (S18): the 24h keep-rules pruned feature rows
+# for events that resolve over weeks, and for fast-lane (sub-hourly)
+# decision points once they aged past 168h. The keep-rules now span the
+# full event horizon: pending = the 1008h censoring cap, resolving /
+# mission = cap + 48h seeder slack (1056h). The seed below puts two
+# 500h-old unlabeled keys -- one slow event, one fast-lane -- and one
+# 1100h-old key (past cap + margin) on the timeline. Latest-2 per asset
+# is arranged so the 500h keys can ONLY survive via Rules 2/6.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def event_settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        features_retention_enabled=True,
+        features_retention_cadence_hours=24.0,
+        features_retention_pending_hours=1008.0,
+        features_retention_resolving_hours=1056.0,
+        features_retention_mission_horizon_hours=1056.0,
+        features_retention_latest_per_asset=2,
+        features_retention_max_rows_per_pass=0,
+        features_retention_batch_size=1000,
+        forecast_event_cap_hours=1008,
+    )
+
+
+@pytest.fixture()
+def legacy_settings() -> Settings:
+    # The pre-redesign 24h rule values, for the contrast test.
+    return Settings(
+        _env_file=None,
+        features_retention_enabled=True,
+        features_retention_cadence_hours=24.0,
+        features_retention_pending_hours=24.0,
+        features_retention_resolving_hours=72.0,
+        features_retention_mission_horizon_hours=168.0,
+        features_retention_latest_per_asset=2,
+        features_retention_max_rows_per_pass=0,
+        features_retention_batch_size=1000,
+        forecast_forward_hours=24,
+        forecast_event_cap_hours=24,
+    )
+
+
+def _seed_event_timeline(engine):
+    """Seed the slow/fast-lane timeline; return the asset ids."""
+    with Session(engine) as session:
+        chain = get_or_create_chain(
+            session, "solana", name="Solana", vm_type="solana", native_symbol="SOL"
+        )
+        source = get_or_create_source(
+            session,
+            name="dexscreener",
+            source_type="market_data",
+            tier="venue",
+            base_url="https://api.dexscreener.com",
+        )
+        quote = upsert_asset(
+            session,
+            chain_id=chain.id,
+            address="So11111111111111111111111111111111111111112",
+            symbol="WSOL",
+            name="Wrapped SOL",
+            first_seen_at=T0 - 1300 * H,
+        )
+        assets: dict[str, int] = {}
+        pairs: dict[str, int] = {}
+        for tag in ("D", "E"):
+            asset = upsert_asset(
+                session,
+                chain_id=chain.id,
+                address=f"Asset{tag}1111111111111111111111111111111111",
+                symbol=f"T{tag}",
+                name=f"Token {tag}",
+                first_seen_at=T0 - 1300 * H,
+            )
+            assets[tag] = asset.id
+            _, pair = upsert_pool_and_pair(
+                session,
+                chain_id=chain.id,
+                dex_id="raydium",
+                pair_address=f"Pair{tag}1111111111111111111111111111111111",
+                base_asset_id=assets[tag],
+                quote_asset_id=quote.id,
+                created_at_source=T0 - 1300 * H,
+            )
+            pairs[tag] = pair.id
+
+        def snap(pair_id: int, ts: datetime, price: float) -> None:
+            insert_market_snapshot_once(
+                session,
+                pair_id=pair_id,
+                source_id=source.id,
+                ts=ts,
+                observed_at=ts,
+                price_usd=price,
+                volume_usd=1000.0,
+                buys=1,
+                sells=0,
+            )
+
+        # Asset D -- the slow event. Entry print before every decision;
+        # the 500h-old decision's forward path prints at +100h, +300h and
+        # resolves at +500h (T0). The 1100h-old decision also has entry +
+        # forward prints (labelable), but sits past cap + margin.
+        for ts, price in (
+            (T0 - 1200 * H, 0.001),
+            (T0 - 1000 * H, 0.0012),
+            (T0 - 400 * H, 0.002),
+            (T0 - 200 * H, 0.004),
+            (T0, 0.009),
+        ):
+            snap(pairs["D"], ts, price)
+        # Asset E -- the fast lane. Entry print at T0-600h, then a
+        # 5-minute-cadence burst for two hours after the 500h-old
+        # decision (its sub-hourly event), nothing after.
+        snap(pairs["E"], T0 - 600 * H, 0.002)
+        for k in range(1, 26):
+            snap(pairs["E"], T0 - 500 * H + timedelta(minutes=5 * k), 0.002 + 0.0001 * k)
+
+        def features(asset_id: int, ts: datetime) -> None:
+            for i, name in enumerate(FEATURE_NAMES):
+                session.add(
+                    models.Feature(
+                        asset_id=asset_id,
+                        decision_ts=ts,
+                        observed_at=ts,
+                        feature_name=name,
+                        feature_value=float(i + 1),
+                        source_count=1,
+                        freshness_score=1.0,
+                        missing_flag=False,
+                        source_refs={},
+                    )
+                )
+
+        # Asset D: latest-2 are T0 and T0-10h, so the 500h key survives
+        # only via the event-horizon rules; the 1100h key must prune.
+        features(assets["D"], T0 - 1100 * H)  # past cap + margin -> prune
+        features(assets["D"], T0 - 500 * H)  # slow event, resolves at +500h -> keep
+        features(assets["D"], T0 - 10 * H)  # latest-2 -> keep
+        features(assets["D"], T0)  # newest -> keep
+        # Asset E: latest-2 are T0 and T0-1h; the fast-lane key at
+        # T0-500h survives only via the event-horizon rules.
+        features(assets["E"], T0 - 500 * H)  # fast-lane event -> keep
+        features(assets["E"], T0 - 1 * H)  # latest-2 -> keep
+        features(assets["E"], T0)  # newest -> keep
+        session.commit()
+    return assets
+
+
+def test_slow_event_key_at_500h_survives_retention(engine, event_settings):
+    assets = _seed_event_timeline(engine)
+    result = run_features_retention(engine, settings=event_settings)
+    assert result.get("error") is None
+    remaining = _keys(engine)
+    # The event resolved 500h after the decision; its feature rows are
+    # still there for the labels that resolution produces.
+    assert (assets["D"], T0 - 500 * H) in remaining
+
+
+def test_fast_lane_key_at_500h_survives_retention(engine, event_settings):
+    assets = _seed_event_timeline(engine)
+    run_features_retention(engine, settings=event_settings)
+    remaining = _keys(engine)
+    # Sub-hourly decision point, 500h old, fine-grained snapshots: kept
+    # for the full horizon exactly like an hourly point.
+    assert (assets["E"], T0 - 500 * H) in remaining
+
+
+def test_key_past_cap_plus_margin_still_prunes(engine, event_settings):
+    assets = _seed_event_timeline(engine)
+    result = run_features_retention(engine, settings=event_settings)
+    remaining = _keys(engine)
+    # 1100h > 1056h (cap 1008 + 48h slack): retention still bounds
+    # growth -- only this key's 3 rows go.
+    assert (assets["D"], T0 - 1100 * H) not in remaining
+    assert result["rows_pruned"] == 3
+    assert result["rows_after"] == 18
+
+
+def test_same_500h_keys_pruned_under_legacy_24h_settings(engine, legacy_settings):
+    # Contrast: under the pre-redesign rule values both 500h keys prune
+    # (past the 168h mission horizon) -- the data loss the fix removes.
+    assets = _seed_event_timeline(engine)
+    run_features_retention(engine, settings=legacy_settings)
+    remaining = _keys(engine)
+    assert (assets["D"], T0 - 500 * H) not in remaining
+    assert (assets["E"], T0 - 500 * H) not in remaining

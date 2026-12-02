@@ -1,21 +1,27 @@
 """Snapshot-coverage measurement (Task 0 precondition).
 
 Everything downstream — forward labels, replay, the entry/exit gates —
-presumes forward windows are actually observed. The label density rule
-(``forecast.labels.forward_evidence_sufficient``) requires at least
-``ceil(window / 6h)`` snapshots in the forward window (4 for the 24h
-window), one of them in the final quartile. Measured on the live DB
-(2026-11-28), ``market_snapshots`` held ~3.4 points per asset over 5 days
-and 99.1% of forecasted assets were unevaluable for forward gains: pairs
-were snapshotted when polled as pairs, but the forecasted/scored set was
-never guaranteed a snapshot cadence.
+presumes forward event paths are actually observed. The label density
+rule (``forecast.labels.forward_evidence_sufficient``) judges whether a
+decision point's forward path is dense enough to earn its labels.
+Measured on the live DB (2026-11-28), ``market_snapshots`` held ~3.4
+points per asset over 5 days and 99.1% of forecasted assets were
+unevaluable for forward gains: pairs were snapshotted when polled as
+pairs, but the forecasted/scored set was never guaranteed a snapshot
+cadence.
 
 This module measures that gap with the *same* rule the labels use — no
-parallel, weaker coverage definition. A decision point is in scope when
-its full forward window has elapsed by ``as_of``; the scope is the most
-recent window of such decision points (decisions in
-``[as_of - 2*window, as_of - window]``), so a daily report judges the
-decision points whose windows accrued under the current cadence.
+parallel, weaker coverage definition. Under event-based labels the
+relevant span is the event horizon: the censoring cap
+(``forecast_event_cap_hours``, 1008h), not the retired 24h forward
+window. A decision point is in scope when its full event horizon has
+elapsed by ``as_of`` (its event resolved or was censored); the scope is
+the most recent horizon of such decision points (decisions in
+``[as_of - 2*cap, as_of - cap]``), so a report judges the decision
+points whose event paths accrued under the current cadence. Density
+across an open event can run to weeks — that is the claim this report
+makes now, and it inherits whatever event-semantics density rule the
+labels module defines, by construction.
 
 Point-in-time discipline: a snapshot counts only when it was *observed*
 by ``as_of`` (``observed_at <= as_of``) — a backfilled row must not
@@ -109,17 +115,20 @@ def _snapshot_timestamps(
 
 
 def snapshot_coverage(session: Session, *, settings: Settings, as_of: datetime) -> CoverageReport:
-    """Measure forward-window snapshot density for forecasted/scored assets.
+    """Measure event-horizon snapshot density for forecasted/scored assets.
 
     Density is judged per decision point with the label rule itself:
     ``forward_evidence_sufficient(snapshot_ts, start=decision_ts,
-    window=timedelta(hours=settings.forecast_forward_hours))``. An asset
-    meets density when at least one of its in-scope decision points
-    passes. ``median/p10_snapshots_per_asset_day`` count each measured
-    asset's snapshots over the measured span (scope start .. ``as_of``).
+    window=timedelta(hours=settings.forecast_event_cap_hours))`` — the
+    window is the 1008h event censoring cap, so the report's
+    ``window_hours`` is the cap and its scope is the most recent
+    completed-horizon cohort of decision points. An asset meets density
+    when at least one of its in-scope decision points passes.
+    ``median/p10_snapshots_per_asset_day`` count each measured asset's
+    snapshots over the measured span (scope start .. ``as_of``).
     """
     as_of = ensure_utc(as_of)
-    window = timedelta(hours=settings.forecast_forward_hours)
+    window = timedelta(hours=settings.forecast_event_cap_hours)
     scope_end = as_of - window
     scope_start = scope_end - window
 
@@ -128,7 +137,7 @@ def snapshot_coverage(session: Session, *, settings: Settings, as_of: datetime) 
     if not asset_ids:
         return CoverageReport(
             as_of=as_of,
-            window_hours=settings.forecast_forward_hours,
+            window_hours=settings.forecast_event_cap_hours,
             assets_measured=0,
             assets_meeting_density=0,
             pass_share=0.0,
@@ -151,7 +160,7 @@ def snapshot_coverage(session: Session, *, settings: Settings, as_of: datetime) 
 
     return CoverageReport(
         as_of=as_of,
-        window_hours=settings.forecast_forward_hours,
+        window_hours=settings.forecast_event_cap_hours,
         assets_measured=len(asset_ids),
         assets_meeting_density=meeting,
         pass_share=meeting / len(asset_ids),

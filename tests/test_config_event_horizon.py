@@ -28,8 +28,17 @@ def test_retention_windows_derive_from_event_cap() -> None:
     # A point stays unresolved until its event completes or the cap
     # censors it, so the pending window spans the full cap.
     assert settings.features_retention_pending_hours == EVENT_CAP_HOURS
-    # Rule 6 protects labelable keys for exactly the cap, no less.
-    assert settings.features_retention_mission_horizon_hours == EVENT_CAP_HOURS
+    # Rule 6 protects labelable keys for the cap PLUS the same 48h
+    # seeder slack as resolving (integration ruling on the S02/S18
+    # conflict: S02 had mission == cap exactly; S18's cap + 48h won --
+    # a row pruned at exactly the cap hour can vanish between label
+    # resolution and the next training pass, and Rule 6's own
+    # max(mission, cap) floor keeps the slack from ever undercutting
+    # the cap). 
+    assert (
+        settings.features_retention_mission_horizon_hours
+        == EVENT_CAP_HOURS + 48.0
+    )
     # Resolving keeps the original slack derivation: two missed-retrain
     # days (48h) beyond the window it follows -- now the cap.
     assert (
