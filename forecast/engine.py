@@ -439,11 +439,7 @@ class ForecastEngine:
                 "status": "insufficient_data",
                 "samples": len(samples),
                 "labels": label_counts,
-                **(
-                    {"event_labels": event_label_counts}
-                    if event_label_counts is not None
-                    else {}
-                ),
+                **({"event_labels": event_label_counts} if event_label_counts is not None else {}),
             }
         model = self._train(session, samples, decision_ts)
         if model is None:
@@ -559,9 +555,7 @@ class ForecastEngine:
         try:
             from forecast.event_engine import EventForecastEngine
 
-            result["event_forecast"] = EventForecastEngine().run(
-                session, decision_ts=decision_ts
-            )
+            result["event_forecast"] = EventForecastEngine().run(session, decision_ts=decision_ts)
         except Exception:  # noqa: BLE001 - event forecasts never block v1.
             pass
         return result
