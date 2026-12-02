@@ -33,6 +33,14 @@ from storage.repository import (
 )
 from tests.conftest import seed_reference
 
+
+def _coverage_settings():
+    # Pin the event censoring cap to 24h so the scope arithmetic stays
+    # on the small timeline these tests seed; the production default is
+    # the 1008h cap (see ingestion/coverage.py).
+    return get_settings().model_copy(update={"forecast_event_cap_hours": 24})
+
+
 H = timedelta(hours=1)
 T0 = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 QUOTE_ADDRESS = "USDC111111111111111111111111111111111111"
@@ -148,7 +156,7 @@ def test_coverage_counts_density_with_the_label_rule(session):
     for offset in (1, 2, 3):
         _add_snapshot(session, pair=pair_b, ts=T0 + offset * H)
 
-    report = snapshot_coverage(session, settings=get_settings(), as_of=T0 + 48 * H)
+    report = snapshot_coverage(session, settings=_coverage_settings(), as_of=T0 + 48 * H)
 
     assert report.assets_measured == 2
     assert report.assets_meeting_density == 1
@@ -181,7 +189,7 @@ def test_coverage_ignores_snapshots_observed_after_as_of(session):
         _add_snapshot(session, pair=pair_c, ts=T0 + offset * H)
     _add_snapshot(session, pair=pair_c, ts=T0 + 20 * H, observed_at=as_of + H)
 
-    report = snapshot_coverage(session, settings=get_settings(), as_of=as_of)
+    report = snapshot_coverage(session, settings=_coverage_settings(), as_of=as_of)
 
     assert report.assets_measured == 2
     assert report.assets_meeting_density == 1
@@ -189,7 +197,7 @@ def test_coverage_ignores_snapshots_observed_after_as_of(session):
 
 
 def test_coverage_empty_scope_is_zero_not_error(session):
-    report = snapshot_coverage(session, settings=get_settings(), as_of=T0 + 48 * H)
+    report = snapshot_coverage(session, settings=_coverage_settings(), as_of=T0 + 48 * H)
 
     assert report.assets_measured == 0
     assert report.assets_meeting_density == 0

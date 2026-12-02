@@ -15,33 +15,45 @@ Keep-set -- a key is kept if ANY rule matches:
    silently shrink the training pool. Labels persist in the ``labels``
    table, so a pruned feature row at a labeled key is unrecoverable.
 2. **Pending** -- ``decision_ts`` within ``FEATURES_RETENTION_PENDING_HOURS``
-   (24h) of the newest decision_ts AND an entry price exists (the label
+   (1008h) of the newest decision_ts AND an entry price exists (the label
    seeder's ``_labelable_at`` entry test: a market snapshot at or before the
-   point, observed by then, with a positive price). The 24h forward label
-   window (``forecast_forward_hours``) has not resolved yet, so the daily
-   retrain's label seeder may still label this point.
-3. **Resolving** -- ``decision_ts`` in [pending, resolving) (24h, 72h) AND
-   an entry price AND >= 1 future snapshot inside the 24h forward window
-   (the seeder's ``_forward_prices`` test). The window has resolved but the
-   daily retrain's seeder may not have run since; 72h gives two
-   missed-retrain days of slack. In practice this rule retains ~0 rows
-   (the seeder labels everything labelable on its daily run); it is a
-   safety net for retrain/prune timing skew, not a data set.
+   point, observed by then, with a positive price). Under event-based
+   labels a point stays unresolved until its event completes (confirmed
+   peak / collapse) or the 1008h censoring cap
+   (``forecast_event_cap_hours``) hits, so the daily retrain's label
+   seeder may still label this point -- minutes later for a fast-lane
+   event, weeks later for a slow build.
+3. **Resolving** -- ``decision_ts`` in [pending, resolving) (1008h, 1056h)
+   AND an entry price AND >= 1 future snapshot inside the event horizon
+   (the seeder's ``_forward_prices`` test, scanned to the cap). The point
+   has resolved or been censored at the cap but the daily retrain's
+   seeder may not have run since; 1056h = cap + 48h, two missed-retrain
+   days of slack. In practice this rule retains ~0 rows (the seeder
+   labels everything labelable on its daily run); it is a safety net for
+   retrain/prune timing skew, not a data set.
 4. **Latest** -- one of the latest ``FEATURES_RETENTION_LATEST_PER_ASSET``
    (2) decision_ts per asset. The drift probe samples the single latest
    decision_ts, ``scoring.engine._changed_features`` needs the previous
    one, and the API reads latest-per-asset.
 6. **Mission horizon** -- ``decision_ts`` within
-   ``features_retention_mission_horizon_hours`` (168h) of ``as_of`` AND an
-   entry price AND >= 1 future snapshot inside the 24h forward window
+   ``features_retention_mission_horizon_hours`` (1056h) of ``as_of`` AND
+   an entry price AND >= 1 future snapshot inside the event horizon
    (the same labelable test as Rule 3, but with NO labels-existence
    condition and a far longer horizon). The mission label types in
-   ``MISSION_LABEL_TYPES`` do not all resolve inside the pending +
-   resolving windows: forward labels resolve inside 24h, but harvest
-   labels resolve only when an episode completes -- well past 72h.
-   Without this rule the first retention pass after the mission labels
-   land would prune the feature rows those labels will need, before the
-   labels exist.
+   ``MISSION_LABEL_TYPES`` resolve only when an episode completes --
+   under event semantics as late as the 1008h cap. Without this rule a
+   retention pass would prune the feature rows those labels will need,
+   before the labels exist.
+
+Retention bound: an UNLABELED key is kept at most 1056h (44 days) past
+its decision_ts -- the 1008h event cap plus 48h of seeder slack -- and
+only while it stays labelable (entry price, plus a forward price inside
+the horizon for Rules 3/6). Labeled keys (Rule 1) and risk-outcome keys
+(Rule 5) are kept at any age by design: they are the trainer and
+validation pools, bounded by label/outcome creation, not by this pass.
+Fast-lane (sub-hourly) decision points follow the same age-based rules:
+their fine-grained snapshot rows make the entry/future tests pass, and
+their keys are protected for the full horizon exactly like hourly ones.
 
 Everything else is pruned, in id-range batches of
 ``FEATURES_RETENTION_BATCH_SIZE`` rows, so a pass never holds a long write
@@ -64,9 +76,10 @@ Known limitations (accepted, documented):
   manual/analytical tools, not the trainer or the live paths.
 - The policy assumes the label seeder runs at least every ~48h (it runs
   as bootstrap inside the daily forecast retrain). If retrains stall for
-  longer than the resolving window, some labelable-but-unlabeled points
-  are pruned and their future labels are lost; the loss is bounded to the
-  points that would have been labeled in that window.
+  longer than the 48h resolving slack beyond the cap, some
+  labelable-but-unlabeled points whose events resolved during the stall
+  are pruned and their labels are lost; the loss is bounded to the
+  points that would have been labeled in that overrun.
 
 Driven the same way as the lake retention (``ops.retention``):
 
@@ -143,22 +156,27 @@ def _entry_exists_sql(alias: str = "f") -> str:
     )
 
 
-def _future_exists_sql(alias: str = "f", *, forward_hours: int) -> str:
+def _future_exists_sql(alias: str = "f", *, horizon_hours: int) -> str:
     """The label seeder's ``_forward_prices`` test, verbatim in SQL.
 
-    >= 1 market snapshot for the asset's pair inside the forward window
-    (decision_ts, decision_ts + forward_hours], observed by the prune's
-    as-of. Both sides are normalised through ``datetime()`` so the
-    comparison is on bare UTC seconds, not on stored strings whose
-    timezone-offset suffix would sort after the bare form at the exact
-    window boundary.
+    >= 1 market snapshot for the asset's pair inside the event horizon
+    (decision_ts, decision_ts + horizon_hours], observed by the prune's
+    as-of. ``horizon_hours`` is the event censoring cap
+    (``forecast_event_cap_hours``, 1008h): a slow event's first forward
+    price may land minutes after the decision while its label needs
+    weeks of path, so the existence test must span the whole horizon --
+    at the old 24h bound this test (and the keys it protects) expired
+    long before a slow event resolved. Both sides are normalised
+    through ``datetime()`` so the comparison is on bare UTC seconds, not
+    on stored strings whose timezone-offset suffix would sort after the
+    bare form at the exact horizon boundary.
     """
     return (
         f"EXISTS (SELECT 1 FROM pairs p2 "
         f"JOIN market_snapshots ms2 ON ms2.pair_id = p2.id "
         f"WHERE p2.base_asset_id = {alias}.asset_id "
         f"AND datetime(ms2.ts) > datetime({alias}.decision_ts) "
-        f"AND datetime(ms2.ts) <= datetime({alias}.decision_ts, '+{forward_hours} hours') "
+        f"AND datetime(ms2.ts) <= datetime({alias}.decision_ts, '+{horizon_hours} hours') "
         f"AND ms2.observed_at <= :as_of "
         f"AND ms2.price_usd IS NOT NULL AND ms2.price_usd > 0)"
     )
@@ -181,7 +199,7 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
             "PRIMARY KEY (asset_id, decision_ts))"
         )
     )
-    forward_hours = int(settings.forecast_forward_hours)
+    event_cap_hours = int(settings.forecast_event_cap_hours)
     pending = float(settings.features_retention_pending_hours)
     resolving = float(settings.features_retention_resolving_hours)
     latest_n = int(settings.features_retention_latest_per_asset)
@@ -205,8 +223,8 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
         ),
         params,
     )
-    # Rule 3 -- resolving: window resolved, entry + future prices present,
-    # awaiting the daily retrain's label seeder.
+    # Rule 3 -- resolving: event resolved or censored at the cap, entry +
+    # future prices present, awaiting the daily retrain's label seeder.
     conn.execute(
         text(
             f"INSERT OR IGNORE INTO {KEEP_TABLE} (asset_id, decision_ts) "
@@ -216,7 +234,7 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
             "AND datetime(f.decision_ts) >= datetime(:as_of, '-"
             f"{resolving:g} hours') "
             f"AND {_entry_exists_sql('f')} "
-            f"AND {_future_exists_sql('f', forward_hours=forward_hours)} "
+            f"AND {_future_exists_sql('f', horizon_hours=event_cap_hours)} "
             "AND NOT EXISTS (SELECT 1 FROM labels l "
             "WHERE l.asset_id = f.asset_id AND l.ts = f.decision_ts)"
         ),
@@ -251,12 +269,13 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
         )
     )
     # Rule 6 -- mission horizon: labelable keys (entry + >= 1 forward
-    # price, the Rule 3 tests) younger than the mission horizon are kept
-    # even with NO row in labels yet. Harvest labels resolve only when an
-    # episode completes, well past the resolving window; without this
-    # rule the pass would prune the feature rows the harvest labels will
-    # need before those labels exist. Unlike Rule 3 there is deliberately
-    # no labels-existence condition and no lower age bound.
+    # price inside the event horizon, the Rule 3 tests) younger than the
+    # mission horizon are kept even with NO row in labels yet. Mission
+    # labels resolve only when an episode completes -- under event
+    # semantics as late as the 1008h cap; without this rule the pass
+    # would prune the feature rows those labels will need before the
+    # labels exist. Unlike Rule 3 there is deliberately no
+    # labels-existence condition and no lower age bound.
     mission = float(settings.features_retention_mission_horizon_hours)
     conn.execute(
         text(
@@ -265,7 +284,7 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
             "WHERE datetime(f.decision_ts) >= datetime(:as_of, '-"
             f"{mission:g} hours') "
             f"AND {_entry_exists_sql('f')} "
-            f"AND {_future_exists_sql('f', forward_hours=forward_hours)}"
+            f"AND {_future_exists_sql('f', horizon_hours=event_cap_hours)}"
         ),
         params,
     )

@@ -341,22 +341,26 @@ class Settings(BaseSettings):
     # See ops/features_retention.py for the full policy.
     features_retention_enabled: bool = True
     features_retention_cadence_hours: float = 24.0
-    # Pending window: points younger than this still have an unresolved
-    # 24h forward label window (forecast_forward_hours); keep them if an
-    # entry price exists so the daily retrain's label seeder can label them.
-    features_retention_pending_hours: float = 24.0
+    # Pending window: under event-based labels a point stays unresolved
+    # until its event completes (confirmed peak / collapse) or the 1008h
+    # censoring cap (forecast_event_cap_hours) hits; points younger than
+    # this are kept if an entry price exists so the label seeder can
+    # still label them when their event resolves -- minutes later for a
+    # fast-lane event, weeks later for a slow build.
+    features_retention_pending_hours: float = 1008.0
     # Resolving window: points older than the pending window but younger
-    # than this, with an entry price AND future prices already in the 24h
-    # forward window, are awaiting the daily retrain's label seeder; 72h
-    # gives two missed-retrain days of slack beyond the 24h window.
-    features_retention_resolving_hours: float = 72.0
+    # than this, with an entry price AND future prices already inside the
+    # event horizon, are awaiting the daily retrain's label seeder;
+    # 1056h = the 1008h cap plus 48h (two missed-retrain days) of slack.
+    features_retention_resolving_hours: float = 1056.0
     # Mission horizon: labelable keys (entry price AND forward prices in
-    # the 24h window) younger than this are kept even with no label row
-    # yet. Harvest labels resolve only when an episode completes -- well
-    # past the resolving window -- so pruning these keys first would
-    # destroy the harvest training pool before its labels exist. See
-    # Rule 6 in ops/features_retention.py.
-    features_retention_mission_horizon_hours: float = 168.0
+    # the event horizon) younger than this are kept even with no label
+    # row yet. Mission labels resolve only when an episode completes --
+    # under event semantics as late as the 1008h cap -- so this matches
+    # the resolving bound: cap + 48h seeder slack. Pruning these keys
+    # first would destroy the mission training pool before its labels
+    # exist. See Rule 6 in ops/features_retention.py.
+    features_retention_mission_horizon_hours: float = 1056.0
     # Live paths need the latest N decision_ts per asset (drift probe
     # samples the latest; scoring._changed_features needs the previous).
     features_retention_latest_per_asset: int = 2
@@ -511,6 +515,14 @@ class Settings(BaseSettings):
     # forecast layer
     forecast_enabled: bool = True
     forecast_forward_hours: int = 24
+    # Event-based redesign: labels and forecasts resolve on EVENT
+    # COMPLETION (confirmed peak / collapse), not at the end of a fixed
+    # forward window. This is the censoring cap: an event still
+    # unresolved 1008h (6 weeks) after its decision point is censored.
+    # Every consumer that must outlive an open event -- retention
+    # keep-rules, coverage scope, the decision-snapshot stage -- derives
+    # its horizon from this cap, never from forecast_forward_hours.
+    forecast_event_cap_hours: int = 1008
     forecast_ignition_threshold: float = 0.20
     # Entry-gate precondition (spec §3/§10): a newest forecast older than
     # this is stale — entry_validated reads False with a named reason

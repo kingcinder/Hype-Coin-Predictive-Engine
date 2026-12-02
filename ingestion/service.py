@@ -947,26 +947,33 @@ class IngestionService:
         return count
 
     def _snapshot_decision_assets(self, session: Session) -> int:
-        """Snapshot every asset whose forecast/score forward window is open.
+        """Snapshot every asset whose forecast/score event is still open.
 
-        Task 0 precondition: the label density rule needs >= 4 snapshots in
-        the 24h after a decision, one in the final quartile — but pair
-        discovery and the refresh rotation (which requires a prior snapshot
-        and revisits an asset once a day) never guaranteed that cadence to
-        the forecasted/scored set, so decision points accrued without
-        forward observations. This stage closes the gap: every asset with a
-        forecast or score inside the last ``forecast_forward_hours`` is
-        re-fetched through the existing DexScreener pair path
-        (``_store_dexscreener_pair`` -> ``insert_market_snapshot_once``)
-        whenever its latest snapshot predates the current hour bucket.
-        Snapshots are hourly buckets, so the stage costs at most one
-        token-pairs call per open-window asset per hour while guaranteeing
-        ~24 snapshots per forward window. Stalest assets go first.
+        Task 0 precondition: the label density rule needs snapshots across
+        a decision point's whole forward path — but pair discovery and the
+        refresh rotation (which requires a prior snapshot and revisits an
+        asset once a day) never guaranteed that cadence to the
+        forecasted/scored set, so decision points accrued without forward
+        observations. This stage closes the gap: every asset with a
+        forecast or score inside the last ``forecast_event_cap_hours``
+        (1008h, the event censoring cap) is re-fetched through the
+        existing DexScreener pair path (``_store_dexscreener_pair`` ->
+        ``insert_market_snapshot_once``) whenever its latest snapshot
+        predates the current hour bucket. Under event-based labels an
+        event stays open until it completes or the cap hits, so the
+        selection window is the cap, not the retired 24h forward window:
+        a slow build decided five weeks ago still gets its hourly
+        snapshot today. Snapshots are hourly buckets, so the stage costs
+        at most one token-pairs call per open-event asset per hour while
+        guaranteeing an hourly cadence across the open event (~1008
+        snapshots over a full-length event). The decided set is up to six
+        weeks of forecasts/scores — a materially bigger collection
+        commitment than the 24h window carried. Stalest assets go first.
         """
         settings = self.settings
         source = self._source(session, "dexscreener")
         now = utc_now()
-        window_start = now - timedelta(hours=settings.forecast_forward_hours)
+        window_start = now - timedelta(hours=settings.forecast_event_cap_hours)
         hour_start = floor_to_hour(now)
         last_snap = (
             select(func.max(models.MarketSnapshot.ts))
