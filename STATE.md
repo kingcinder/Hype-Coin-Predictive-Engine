@@ -195,6 +195,48 @@ or `STATE.md` existed before 2026-09-09.
   to 9 with the set named. No implementation change resulted from
   either failure — both were contract assertions, verified against
   the emitter source. Design doc §1/§2/§6 + appendix updated.
+- **Fixture-seam rewire SCOPED (gates stage; not a simple repoint).**
+  tests/test_event_fixtures.py's expectations span three
+  vocabularies: (i) event semantics that map faithfully onto the
+  foundation emitter (ignition↔event_occurred, forward_max_gain_pct↔
+  event_peak_gain_pct, hours_to_peak/trough↔event_*, event_complete);
+  (ii) bookkeeping with different absence semantics (the fixtures
+  expect a `censored` row present as "0"/"1"; the foundation writes
+  `event_censored` only when censored, plus the cause row); and
+  (iii) legacy outcome labels NO current entry point emits over the
+  cap horizon — executable_peak_gain_s02/s10/s25,
+  harvest_window_start_hours, second_leg, exit_window_feasible_*,
+  collapse/collapse_confirmed — computed by forecast/harvest.py +
+  the legacy label path, window-bound to 24h (fixtures 2/3/4B fail
+  on values, the rest only on bookkeeping, per the file's header).
+  A faithful rewire therefore needs the executable-outcome
+  computation driven over each event's resolution span — that is
+  S10's sample-assembly territory. Sequence the rewire WITH S10's
+  integration (S10 still HELD on its targeted-run gate): seam drives
+  the foundation generator + the outcome writer, translating (i)/(ii)
+  at the seam. If S10 is ultimately ruled not-merged, the fixture
+  file needs its own ruling (translate-and-reduce vs stay red) —
+  do not quietly weaken its expectations.
+- **S07 hazard model MERGED** (`event/s07-hazard` @ 3f8dd1a, clean
+  merge): Kaplan-Meier right-censoring (per-bin risk sets; censored
+  observations never event at the cap — the audit's flagged bias
+  removed), restricted-mean survival time, tiered binning (hourly
+  0–24h, 6-hourly to 168h, daily to 1008h; ≤24h horizons keep the
+  legacy all-hourly shape). **S07↔S08 INTERFACE CROSS-CHECK CLOSED**
+  (queued when S08 landed; verified from both sides' source before
+  merging): S08's `DiscreteHazardModel(int(cap_hours))` lands on
+  S07's positional `forward_hours` alias and resolves to the same
+  horizon; `.fit(times, events)` unchanged; `expected_hours`
+  preserved with its p ≥ 0.5 semantics; `HazardFit.mean_time_to_peak`
+  preserved; new HazardFit fields (bin_edges, censored_count)
+  defaulted and appended last, so positional construction and
+  pre-rebuild pickles still read; `survival_at(hours)` added for the
+  cohort-exit consumer. SHARED DEBT noted by both S07 and S08:
+  test_forecast_engine_trains_and_predicts_collapse and
+  test_phase_conditioned_hazards have never completed anywhere
+  (environment kills, zero failures in everything that finished) —
+  the S08 pre-merge gate run and the gates-stage full run must
+  close them for both branches.
 
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
