@@ -11,6 +11,96 @@ or `STATE.md` existed before 2026-09-09.
   `[report]` = sourced from `docs/validation-field-report.md` (file read; numbers quoted match);
   `[briefing]` = not yet independently checked.
 
+## EVENT-BASED FORECASTING LAYER — CRITERIA CORRECTION + V2 FORECASTER — 2026-12-02
+
+- **Criteria correction (Dither, 2026-12-02 ~06:06 PST):** the prediction
+  target is NOT a 24-hour event and never was the criterion. The event's
+  timescale is variable — **45 minutes to 4–5 weeks**.
+  `forecast_forward_hours = 24` is a config artifact, not the mission; the
+  earlier "peaks land at 19–24h" evidence was window-shaped (events are
+  only ever measured inside the window in use, so the statistic described
+  the window, not the phenomenon). Chosen design: event-based,
+  time-to-peak, no fixed window. Full design:
+  `docs/event-based-forecasting-2026-12-02.md`.
+- **Event labels landed (worktree, uncommitted at writing):**
+  `generate_event_labels` in `forecast/labels.py`, called additively from
+  `ForecastEngine.run` (failure-isolated, same pattern as the seed/dense
+  passes). An event is a qualifying rise to `p0 × (1 + forecast_ignition_threshold)`
+  (0.20, reused) at any time after the decision point; the peak is
+  confirmed by the existing harvest collapse rule (0.50 drawdown, 0.20
+  recovery band, 4h window, reused). New `label_type`s: `event_occurred`,
+  `event_hours_to_peak`, `event_peak_gain_pct`, `event_hours_to_trough`,
+  `event_post_peak_drawdown_pct`, `event_forward_max_drawdown_pct`,
+  `event_complete`, `event_censored`. **Censoring is explicit:** a point
+  unresolved at the cap (`forecast_event_cap_hours = 1008`, 6 weeks, new)
+  or at data end writes `event_censored = "1"` only — never a false
+  no-event zero — and replaces itself with the completed set on
+  resolution. The cap is a censoring boundary, not a window.
+- **Forecaster landed (worktree):** `EventForecastEngine` in new
+  `forecast/event_engine.py`, model version
+  `forecast_event_model_version = "gbm-hist-v2-event"` (new constant in
+  `common/config.py`, with `forecast_event_min_samples = 30`). Trains
+  only on `event_complete = "1"` points (censored points excluded by a
+  positive rule), chronological 70/30 split with per-sample purge by
+  each sample's own resolution time. Outputs: `p_event`
+  (HistGradientBoosting classifier, isotonic-calibrated on cross-fitted
+  OOF probabilities, v1 pattern), `expected_hours_to_peak` (regressor
+  on `log1p(hours_to_peak)`, completed events only), and
+  `expected_peak_gain_pct` (regressor, completed events only), plus
+  `p_collapse_cap` over the full cap. Rows write to `storage.Forecast`
+  under the v2 version; migration **0044** adds nullable `p_event` /
+  `expected_peak_gain_pct` columns (this number is now used here — the
+  Task 12b wallet-PnL migration planned as 0044 above never landed).
+  Below 30 completed samples the engine records `insufficient_data`
+  and writes no forecasts; a single-class sub-model is `None` and its
+  outputs are `None`, never fabricated.
+- **Event `research_priority` landed:** `research_priority_event` in
+  `scoring/formulas.py`, same 0.45 / 0.30 / 0.25 weights as the v1 rule
+  formula: `p_event` term, real predicted peak-gain term (the
+  insertion point v1 left as a placeholder), and a **log-scale lead
+  term** over [0.75h, 1008h] — a 45-minute ignition scores 100, a
+  6-week build scores 0 on lead alone but still ranks on the other
+  two terms. Stored in each v2 forecast's `details`; the v1 formula
+  is unchanged for v1 callers.
+- **Event validation landed (worktree, report-only):**
+  `validation/harness.py` gains `EventRow`, `load_event_rows`,
+  `load_event_label_census`, and `evaluate_event_outcomes`, emitting
+  `output = "event_forecast"` cells: `precision_at_10` on `p_event`,
+  `time_to_peak_mae_hours`, `peak_gain_mae`, `peak_timing_hit_rate`
+  (|ln(pred/actual)| ≤ ln(1.5)), and descriptive
+  `post_peak_drawdown_mean`. Censored points are excluded from every
+  denominator and counted in a report note; empty populations emit
+  `insufficient_data` cells, never numeric values. No `status.py`
+  gate changes in this build.
+- **Exit side unchanged:** predicted peak timing on v2 rows is the
+  exit-signal input that conceptually replaces the 24h pacing
+  assumptions, but `exit_pacing_enabled` stays **False** — it remains
+  falsification-gated on the unmeasured depth-lead study (Task 15),
+  and this build changes no exit-policy code.
+- **Version separation:** the v1 24h machinery — labels, forecaster
+  (`gbm-hist-v1`), cycle, metrics history — is untouched and still
+  running. The event layer is additive only; v1 and v2 forecast rows
+  coexist under the existing unique key, which already includes
+  `model_version`.
+- **Honest data limit:** the VPS has collected snapshots only since
+  **2026-11-30**, so at launch only fast events (hours to a few days)
+  can possibly have completed labels; week-scale events are all still
+  censored, correctly. The launch training set is therefore biased
+  toward fast events, the censored share is reported in the metrics,
+  and no week-scale claim is made until week-scale events have had
+  time to happen. Nothing is backfilled with assumptions.
+- **Status at writing: built, NOT deployed, NO live results.**
+  The code above sits uncommitted in the `hype-coin-event` worktree
+  (modified: `common/config.py`, `forecast/engine.py`,
+  `forecast/labels.py`, `scoring/formulas.py`, `storage/models.py`,
+  `validation/harness.py`; new: `forecast/event_engine.py`, migration
+  0044, `tests/test_event_engine.py`, `tests/test_event_labels.py`,
+  `tests/test_event_priority.py`, `tests/test_event_validation.py`).
+  Deployment to the VPS, migration 0044 on the live DB, and any live
+  v2 forecast / validation numbers are **pending** and must be
+  recorded here when they exist — this entry claims none.
+  `[verified 2026-12-02 against the worktree; live state not checked]`
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`

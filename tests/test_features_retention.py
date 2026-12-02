@@ -9,10 +9,14 @@ The fixture seeds three assets on a fixed timeline (T0 = newest
 decision_ts) that exercises every rule and every prune case:
 
 - Asset A (pair with entry + future snapshots): an old labeled key, an old
-  unlabeled key, a resolving-band key with a future price, a resolving-band
-  key without one, pending keys with entry prices, and two labelable keys
-  past the resolving window with no labels yet -- one inside the mission
-  horizon (120h, kept by rule 6) and one beyond it (240h, pruned).
+  unlabeled key, a resolving-band key with a future price, a key past the
+  event cap with entry prices, pending keys with entry prices, and two
+  labelable keys past the resolving window with no labels yet -- one
+  inside the mission/event horizon (120h, kept by rule 6) and one beyond
+  the event cap (1200h, pruned). (Fixture ages re-anchored 2026-12-02 for
+  the event retention guard: keys formerly at 240h/90h/60h sit inside the
+  1008h event cap and are now correctly kept as unresolved event decision
+  points, so the prune cases moved beyond the cap; counts unchanged.)
 - Asset B (pair with a single late snapshot): old/resolving/pending keys
   with no entry price, and pending keys with one.
 - Asset C (no pair, so no snapshots at all): only the latest-two rule can
@@ -118,12 +122,14 @@ def _seed(engine):
             )
             pairs[tag] = pair.id
         # Asset A: entry + future coverage across the timeline. The
-        # -250/-230 and -130/-110 pairs give the 240h-old and 120h-old
+        # -1250/-1190 and -130/-110 pairs give the 1200h-old and 120h-old
         # feature keys below an entry price plus a forward price each,
-        # i.e. both keys are labelable in the seeder's sense.
+        # i.e. both keys are labelable in the seeder's sense; -1150 is
+        # the entry print for the 1100h/1050h-old prune keys.
         for ts, price in (
-            (T0 - 250 * H, 0.0005),
-            (T0 - 230 * H, 0.0006),
+            (T0 - 1250 * H, 0.0004),
+            (T0 - 1190 * H, 0.00045),
+            (T0 - 1150 * H, 0.0005),
             (T0 - 130 * H, 0.0007),
             (T0 - 110 * H, 0.0008),
             (T0 - 100 * H, 0.001),
@@ -186,12 +192,12 @@ def _seed(engine):
                 )
 
         # Asset A.
-        features(assets["A"], T0 - 240 * H)  # labelable, beyond mission horizon -> prune
+        features(assets["A"], T0 - 1200 * H)  # labelable, beyond event cap -> prune
         features(assets["A"], T0 - 120 * H)  # labelable, no labels yet -> keep (rule 6)
         features(assets["A"], T0 - 100 * H)
         labels(assets["A"], T0 - 100 * H)  # labeled -> keep (rule 1)
-        features(assets["A"], T0 - 90 * H)  # old, outside resolving -> prune
-        features(assets["A"], T0 - 60 * H)  # resolving, entry but no future -> prune
+        features(assets["A"], T0 - 1100 * H)  # old, beyond event cap -> prune
+        features(assets["A"], T0 - 1050 * H)  # beyond event cap, entry -> prune
         features(assets["A"], T0 - 30 * H)  # resolving, entry + future -> keep (rule 3)
         features(assets["A"], T0 - 10 * H)  # pending + entry -> keep (rule 2)
         features(assets["A"], T0 - 1 * H)  # pending + entry, latest -> keep
@@ -221,9 +227,9 @@ def _seed(engine):
         (c, T0 - 1 * H),
     }
     prune = {
-        (a, T0 - 240 * H),
-        (a, T0 - 90 * H),
-        (a, T0 - 60 * H),
+        (a, T0 - 1200 * H),
+        (a, T0 - 1100 * H),
+        (a, T0 - 1050 * H),
         (b, T0 - 100 * H),
         (b, T0 - 50 * H),
         (b, T0 - 10 * H),
@@ -252,7 +258,7 @@ def _count(engine) -> int:
 def test_prune_keeps_needed_rows_and_removes_only_prunable_ones(engine, settings):
     expected = _seed(engine)
     # 51 rows: the seed gained two labelable keys for Rule 6 -- the 120h
-    # key survives by Rule 6 (mission horizon), the 240h key prunes.
+    # key survives by Rule 6 (mission/event horizon), the 1200h key prunes.
     assert _count(engine) == 51
 
     result = run_features_retention(engine, settings=settings)
@@ -272,9 +278,9 @@ def test_prune_keeps_labeled_keys_of_any_age(engine, settings):
     expected = _seed(engine)
     run_features_retention(engine, settings=settings)
     remaining = _keys(engine)
-    # The 100h-old labeled key survives; the equally old unlabeled keys do not.
+    # The 100h-old labeled key survives; the unlabeled beyond-cap keys do not.
     assert (expected["assets"]["A"], T0 - 100 * H) in remaining
-    assert (expected["assets"]["A"], T0 - 90 * H) not in remaining
+    assert (expected["assets"]["A"], T0 - 1100 * H) not in remaining
     assert (expected["assets"]["B"], T0 - 100 * H) not in remaining
     assert (expected["assets"]["C"], T0 - 100 * H) not in remaining
 
@@ -292,7 +298,7 @@ def test_prune_keeps_resolving_with_future_and_prunes_without(engine, settings):
     run_features_retention(engine, settings=settings)
     remaining = _keys(engine)
     assert (expected["assets"]["A"], T0 - 30 * H) in remaining
-    assert (expected["assets"]["A"], T0 - 60 * H) not in remaining
+    assert (expected["assets"]["A"], T0 - 1050 * H) not in remaining
 
 
 def test_prune_keeps_latest_two_per_asset_even_without_prices(engine, settings):
@@ -307,7 +313,7 @@ def test_prune_keeps_latest_two_per_asset_even_without_prices(engine, settings):
 def test_prune_is_idempotent(engine, settings):
     _seed(engine)
     first = run_features_retention(engine, settings=settings)
-    assert first["rows_pruned"] == 21  # includes the beyond-horizon 240h key (Rule 6)
+    assert first["rows_pruned"] == 21  # includes the beyond-cap 1200h key (Rule 6)
     second = run_features_retention(engine, settings=settings)
     assert second["rows_pruned"] == 0
     assert second["rows_before"] == second["rows_after"] == 30
@@ -420,17 +426,17 @@ def test_empty_features_table_is_a_clean_noop(engine, settings):
 def test_prune_keeps_mission_label_keys_before_labels_exist(engine, settings):
     # Feature key 120h old (past pending 24h + resolving 72h), entry +
     # forward prices present, ZERO rows in labels for it. Under the old
-    # rules it prunes; under Rule 6 (mission horizon 168h) it must survive.
+    # rules it prunes; under Rule 6 (mission/event horizon) it must survive.
     seeded = _seed(engine)
     run_features_retention(engine, settings=settings)
     assert (seeded["assets"]["A"], T0 - 120 * H) in _keys(engine)
 
 
 def test_prune_still_prunes_beyond_mission_horizon(engine, settings):
-    # Same labelable shape at 240h old: outside the 168h horizon, pruned.
+    # Same labelable shape at 1200h old: outside the event cap, pruned.
     seeded = _seed(engine)
     run_features_retention(engine, settings=settings)
-    assert (seeded["assets"]["A"], T0 - 240 * H) not in _keys(engine)
+    assert (seeded["assets"]["A"], T0 - 1200 * H) not in _keys(engine)
 
 
 def test_mission_label_types_match_label_constants():
