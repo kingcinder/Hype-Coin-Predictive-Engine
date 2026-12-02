@@ -966,18 +966,28 @@ class ForecastEngine:
             dtype=float,
         )
 
+    def _event_cap_hours(self) -> float:
+        """The event censoring cap in hours (``forecast_event_cap_hours``,
+        1008h = 6 weeks). The hazard fits are parameterized by this cap —
+        a censoring boundary, not a prediction window: event times are
+        measured at their true elapsed times up to the cap, and non-events
+        are censored at the cap. Falls back to 1008 when the setting is
+        absent (pre-merge branches without the S01 config field)."""
+        cap = getattr(self.settings, "forecast_event_cap_hours", 1008)
+        return max(1.0, float(cap or 1008))
+
     def _fit_hazard(self, session: Session, samples: list[Sample]) -> HazardFit:
-        forward_hours = float(self.settings.forecast_forward_hours)
+        cap_hours = self._event_cap_hours()
         times: list[float] = []
         events: list[bool] = []
         for sample in samples:
             events.append(sample.y_collapse == 1)
             if sample.y_collapse == 1:
                 trough_hours = self._trough_hours(session, sample.asset_id, sample.ts)
-                times.append(trough_hours if trough_hours is not None else forward_hours)
+                times.append(trough_hours if trough_hours is not None else cap_hours)
             else:
-                times.append(forward_hours)
-        return DiscreteHazardModel(self.settings.forecast_forward_hours).fit(times, events)
+                times.append(cap_hours)
+        return DiscreteHazardModel(int(cap_hours)).fit(times, events)
 
     def _fit_phase_hazards(self, session: Session, samples: list[Sample]) -> dict[str, HazardFit]:
         """One time-to-collapse survival fit per lifecycle phase.
@@ -1002,17 +1012,15 @@ class ForecastEngine:
         return {slug: self._fit_peak_hazard(session, bucket) for slug, bucket in buckets.items()}
 
     def _peak_hours(self, session: Session, asset_id: int, ts: datetime) -> float | None:
-        forward = timedelta(hours=self.settings.forecast_forward_hours)
+        cap = timedelta(hours=self._event_cap_hours())
         from backtest.runner import point_in_time_market_rows
 
         rows = [
             row
-            for row in point_in_time_market_rows(
-                session, asset_id=asset_id, decision_ts=ts + forward
-            )
+            for row in point_in_time_market_rows(session, asset_id=asset_id, decision_ts=ts + cap)
             if row.price_usd is not None
             and ensure_utc(row.ts) > ts
-            and ensure_utc(row.ts) <= ts + forward
+            and ensure_utc(row.ts) <= ts + cap
         ]
         if not rows:
             return None
@@ -1020,31 +1028,31 @@ class ForecastEngine:
         return max(0.0, (ensure_utc(peak.ts) - ts).total_seconds() / 3600.0)
 
     def _fit_peak_hazard(self, session: Session, samples: list[Sample]) -> HazardFit:
-        """Time-to-peak survival fit: when does the pump peak inside the window."""
-        forward_hours = float(self.settings.forecast_forward_hours)
+        """Time-to-peak survival fit: when the pump peaks, measured at its
+        true elapsed time up to the event cap; non-ignitions are censored
+        at the cap."""
+        cap_hours = self._event_cap_hours()
         times: list[float] = []
         events: list[bool] = []
         for sample in samples:
             events.append(sample.y_ignition == 1)
             if sample.y_ignition == 1:
                 peak_hours = self._peak_hours(session, sample.asset_id, sample.ts)
-                times.append(peak_hours if peak_hours is not None else forward_hours)
+                times.append(peak_hours if peak_hours is not None else cap_hours)
             else:
-                times.append(forward_hours)
-        return DiscreteHazardModel(self.settings.forecast_forward_hours).fit(times, events)
+                times.append(cap_hours)
+        return DiscreteHazardModel(int(cap_hours)).fit(times, events)
 
     def _trough_hours(self, session: Session, asset_id: int, ts: datetime) -> float | None:
-        forward = timedelta(hours=self.settings.forecast_forward_hours)
+        cap = timedelta(hours=self._event_cap_hours())
         from backtest.runner import point_in_time_market_rows
 
         rows = [
             row
-            for row in point_in_time_market_rows(
-                session, asset_id=asset_id, decision_ts=ts + forward
-            )
+            for row in point_in_time_market_rows(session, asset_id=asset_id, decision_ts=ts + cap)
             if row.price_usd is not None
             and ensure_utc(row.ts) > ts
-            and ensure_utc(row.ts) <= ts + forward
+            and ensure_utc(row.ts) <= ts + cap
         ]
         if not rows:
             return None
