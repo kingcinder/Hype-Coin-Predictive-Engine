@@ -14,17 +14,26 @@ S20 horizon sweep (event-based redesign): the lead-time term the
 reframe originally pinned was LINEAR in the 24h forward window —
 ``100 - hours * (100 / forecast_forward_hours)`` — so it hit zero at
 exactly 24h and every slower event (a 3-week build = 504h) scored
-identically zero lead-time credit. The event-based formula replaces
-it with a log scale over the mission's full timescale, 0.75h–1008h:
+identically zero lead-time credit. The event-based formula maps lead
+time on a log scale over the mission's full timescale, 0.75h–1008h:
 
     lead(h) = clamp(100 * (ln(1008) - ln(h)) / (ln(1008) - ln(0.75)))
 
 so credit falls linearly in log-hours (each doubling of the wait
 costs the same credit), a missing prediction still earns no credit,
-and the 0.45 / 0.30 / 0.25 weights are unchanged. The exact pins
-below are rewritten to this scale — they FAIL against the linear-term
-code until the scoring change lands, by design (audit §11: the
-expectations must be rewritten, not adjusted).
+and the 0.45 / 0.30 / 0.25 weights are unchanged.
+
+INTEGRATION RULING (design doc 2026-12-02 §3 governs): the log scale
+lives in the EVENT form (``research_priority_event``), which
+``compute_scores`` delegates to only when the feature dict carries
+both event keys (``p_event`` + ``expected_peak_gain_pct``); without
+event keys the v1 formula above is unchanged, byte for byte. S20's
+original pins routed the log scale through the no-event-keys path
+(S13's global reframe); that reframe was NOT adopted — it would
+rewrite the live v1 ranking for every asset without a v2 forecast.
+The pins below therefore exercise the log scale through the event
+form and pin the fallback path to its v1 values. S13's global
+reframe remains an amendment candidate for Dither.
 """
 
 from __future__ import annotations
@@ -34,7 +43,7 @@ from datetime import UTC, datetime
 import pytest
 
 from common.enums import RiskBand
-from scoring.formulas import compute_scores
+from scoring.formulas import compute_scores, research_priority_event
 from validation.harness import EntryRow, evaluate_entry
 
 
@@ -44,6 +53,8 @@ def features(
     ignition_signal: float | None = None,
     collapse_probability: float = 0.0,
     expected_hours_to_peak: float | None = None,
+    p_event: float | None = None,
+    expected_peak_gain_pct: float | None = None,
     band: str | None = None,
 ) -> dict[str, float]:
     """Feature dict for ``compute_scores``.
@@ -83,6 +94,10 @@ def features(
         feats["ignition_signal"] = ignition_signal
     if expected_hours_to_peak is not None:
         feats["expected_hours_to_peak"] = expected_hours_to_peak
+    if p_event is not None:
+        feats["p_event"] = p_event
+    if expected_peak_gain_pct is not None:
+        feats["expected_peak_gain_pct"] = expected_peak_gain_pct
     return feats
 
 
@@ -134,23 +149,37 @@ def test_p_ignition_falls_back_to_ignition_signal() -> None:
     # scoring/engine.py does not (yet) pass the persisted forecast's
     # p_ignition_24h / expected_hours_to_peak through the feature dict;
     # until it does, the factory's ignition_signal feature carries the
-    # ignition probability. 0.45*80 + 0.30*80 + 0.25*lead_log(3h),
-    # lead_log(3h) = 80.755014 on the 0.75h-1008h log scale.
+    # ignition probability. With NO event keys present, the design
+    # (doc §3) keeps the v1 formula byte-identical, linear lead term
+    # included: 0.45*80 + 0.30*80 + 0.25 * (100 - 3 * 100/24) = 81.875.
+    # (S20's original pin, 80.188754, priced the fallback with the log
+    # lead term — S13's unadopted global reframe; see the docstring.)
     result = compute_scores(
         features(ignition_signal=0.8, expected_hours_to_peak=3.0),
         [],
     )
-    assert result.research_priority == pytest.approx(80.188754)
+    assert result.research_priority == pytest.approx(81.875)
 
 
 def test_persisted_forecast_wins_over_ignition_signal() -> None:
-    # When both are present, p_ignition_24h is the forecast's number and
-    # wins: 0.45*10 + 0.30*10 + 0.25*lead_log(3h) = 27.688754.
+    # A persisted EVENT forecast (both event keys present) delegates
+    # to the event form, and its numbers win over the ignition signal:
+    # 0.45*10 + 0.30*10 + 0.25*lead_log(3h) = 27.688754, with
+    # lead_log(3h) = 80.755014 on the 0.75h-1008h log scale.
     result = compute_scores(
-        features(p_ignition=0.1, ignition_signal=0.9, expected_hours_to_peak=3.0),
+        features(
+            p_ignition=0.1,
+            ignition_signal=0.9,
+            p_event=0.1,
+            expected_peak_gain_pct=0.1,
+            expected_hours_to_peak=3.0,
+        ),
         [],
     )
-    assert result.research_priority == pytest.approx(27.688754)
+    # compute_scores rounds research_priority to 4dp in the result
+    # (scoring/formulas.py, pre-existing v1 behavior), so the 6dp pin
+    # is checked at 1e-4: the unrounded event form is 27.68875358.
+    assert result.research_priority == pytest.approx(27.688754, abs=1e-4)
 
 
 def test_missing_hours_to_peak_earns_no_lead_time_credit() -> None:
@@ -168,9 +197,10 @@ def test_lead_time_credit_is_log_scaled_over_the_event_timescale() -> None:
     # credit) and the censoring cap (1008h -> no credit). With
     # p_ignition = 0 the priority is exactly 0.25 * lead.
     def priority_at(hours: float) -> float:
-        return compute_scores(
-            features(p_ignition=0.0, expected_hours_to_peak=hours), []
-        ).research_priority
+        # The log scale is the EVENT form's lead term (design doc §3);
+        # pin it at the form itself, with the probability and gain
+        # terms zeroed so the value is the pure weighted lead credit.
+        return research_priority_event(0.0, None, hours)
 
     assert priority_at(0.75) == pytest.approx(25.0)
     # Geometric midpoint of the span: sqrt(0.75 * 1008) ~= 27.4955h.

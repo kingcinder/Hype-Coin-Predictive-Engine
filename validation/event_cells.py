@@ -1429,9 +1429,8 @@ def evaluate_event_exit(
     ):
         value = float(stat(core.drawdown_avoided))
         baseline = float(stat(core.ladder_drawdown_avoided))
-        stat_fn: Callable[[list[float]], float] = lambda sample, s=stat: float(
-            s(np.array(sample, dtype=float))
-        )
+        def stat_fn(sample: list[float], _stat: Callable[..., float] = stat) -> float:
+            return float(_stat(np.array(sample, dtype=float)))
         ci = bootstrap_ci(
             _asset_groups(episodes, core.drawdown_avoided),
             stat_fn,
