@@ -18,7 +18,12 @@ from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from common.config import Settings, get_settings
-from forecast.labels import LABEL_FORWARD_MAX_GAIN, LABEL_HOURS_TO_PEAK
+from forecast.labels import (
+    LABEL_COLLAPSE_CONFIRMED,
+    LABEL_FORWARD_MAX_GAIN,
+    LABEL_HOURS_TO_PEAK,
+    LABEL_HOURS_TO_TROUGH,
+)
 from storage import models
 from validation.baselines import (
     base_rate_proportion,
@@ -47,6 +52,13 @@ from validation.metrics import (
     bootstrap_rows_ci as _bootstrap_ci,
 )
 from validation.report import MetricCell, ValidationReport
+from validation.resolution import (
+    EVENT_CAP_HOURS,
+    EventEvidence,
+    Resolution,
+    classify_resolution,
+    summarize_resolutions,
+)
 
 # Design doc §2.1.3: embargo must be >= the 24h forward horizon.
 EMBARGO_HOURS = 48
@@ -101,6 +113,22 @@ class ForecastRow:
     p_ignition_24h: float
     expected_hours_to_collapse: float | None
     expected_hours_to_peak: float | None
+
+
+@dataclass
+class HazardOutcome:
+    """Realized collapse outcome for one forecast decision point.
+
+    ``event_hours`` is the realized time to trough when the asset
+    collapsed (from the ``hours_to_trough`` label, unclamped — a slow
+    collapse is a slow collapse, not a 24 h one). ``censoring_hours`` is
+    the forward evidence span actually observed for the row, bounded by
+    the event cap: the honest right-censoring time for a non-event.
+    """
+
+    collapsed: bool
+    event_hours: float | None
+    censoring_hours: float
 
 
 # Spec §5 binary head: an entry "hit" is a max forward gain of +100%.
@@ -1153,29 +1181,21 @@ def evaluate_band_outcomes(
     return cells
 
 
-def evaluate_hazard(
+def _hazard_series(
     forecasts: list[ForecastRow],
-    outcomes_by_asset_ts: dict[tuple[int, datetime], tuple[bool, float]],
-    *,
-    regime: str,
-    min_samples: int = 30,
-) -> list[MetricCell]:
-    """Harrell C-index for time-to-collapse with right-censoring (§1.6/§2.4).
+    outcomes_by_asset_ts: dict[tuple[int, datetime], HazardOutcome],
+) -> tuple[list[float], list[float], list[float], int, int]:
+    """Assemble (risks, times, events, n_censored, matched) for the C-index.
 
-    ``outcomes_by_asset_ts`` maps (asset, forecast_ts) -> (collapsed, trough_hours),
-    keyed by the forecast's *source feature timestamp* (the ts the forecast
-    was made from), not the training-run timestamp.
-    A forecast's event time is the realized trough hours when the asset
-    collapsed inside the window; otherwise it is right-censored at the 24h
-    horizon. The risk score is expected_hours_to_collapse (shorter = higher
-    risk), negated for the C-index's higher-risk-higher convention.
-    Forecasts with expected_hours_to_collapse None (p_collapse < 0.5) are the
-    model's "no collapse within the horizon" prediction: they enter with risk
-    24.0 (the censoring horizon, i.e. the lowest-risk prediction) instead of
-    being dropped — dropping them would compute concordance only on the
-    high-risk subset.
+    Times carry the event model's semantics, not the retired 24 h window:
+    a collapsed row's time is its realized trough hours, unclamped; a
+    non-collapsed row is right-censored at its own observed evidence span
+    (``HazardOutcome.censoring_hours``, bounded by the event cap) — a
+    censored observation, never a negative. A collapsed row whose trough
+    time was not persisted enters at its censoring span: the event is
+    known to have occurred inside the observed window, and the span end
+    is the latest honest time for it.
     """
-    cells: list[MetricCell] = []
     risks: list[float] = []
     times: list[float] = []
     events: list[float] = []
@@ -1188,23 +1208,51 @@ def evaluate_hazard(
         outcome = outcomes_by_asset_ts.get((f.asset_id, key_ts))
         if outcome is None:
             continue
-        collapsed, trough_hours = outcome
         matched += 1
         risks.append(
             float(f.expected_hours_to_collapse)
             if f.expected_hours_to_collapse is not None
-            else 24.0
+            else EVENT_CAP_HOURS
         )
-        if collapsed:
-            # event at the realized trough (bounded by the 24h horizon)
-            times.append(min(float(trough_hours) if trough_hours is not None else 24.0, 24.0))
+        if outcome.collapsed:
+            times.append(
+                float(outcome.event_hours)
+                if outcome.event_hours is not None
+                else float(outcome.censoring_hours)
+            )
             events.append(1.0)
         else:
-            # right-censored at the forward horizon — a censored observation,
-            # never a negative.
-            times.append(24.0)
+            times.append(float(outcome.censoring_hours))
             events.append(0.0)
             n_censored += 1
+    return risks, times, events, n_censored, matched
+
+
+def evaluate_hazard(
+    forecasts: list[ForecastRow],
+    outcomes_by_asset_ts: dict[tuple[int, datetime], HazardOutcome],
+    *,
+    regime: str,
+    min_samples: int = 30,
+) -> list[MetricCell]:
+    """Harrell C-index for time-to-collapse with right-censoring (§1.6/§2.4).
+
+    ``outcomes_by_asset_ts`` maps (asset, forecast_ts) -> HazardOutcome,
+    keyed by the forecast's *source feature timestamp* (the ts the forecast
+    was made from), not the training-run timestamp.
+    A forecast's event time is the realized trough hours when the asset
+    collapsed; otherwise it is right-censored at the row's observed
+    evidence span under the event cap (see :func:`_hazard_series`). The
+    risk score is expected_hours_to_collapse (shorter = higher risk),
+    negated for the C-index's higher-risk-higher convention.
+    Forecasts with expected_hours_to_collapse None (p_collapse < 0.5) are
+    the model's "no collapse within the cap" prediction: they enter with
+    risk EVENT_CAP_HOURS (the cap, i.e. the lowest-risk prediction)
+    instead of being dropped — dropping them would compute concordance
+    only on the high-risk subset.
+    """
+    cells: list[MetricCell] = []
+    risks, times, events, n_censored, matched = _hazard_series(forecasts, outcomes_by_asset_ts)
     n = len(risks)
     if n < min_samples:
         return [
@@ -1709,25 +1757,150 @@ def load_exit_rows(session: Session, *, settings: Settings | None = None) -> lis
     return replay_exit_rows(session, start=start, end=end, settings=settings or get_settings())
 
 
-def load_forecast_outcomes(session: Session) -> dict[tuple[int, datetime], tuple[bool, float]]:
-    """Collapse-window outcome per (asset, forecast_ts) from the label table.
+def load_forecast_outcomes(session: Session) -> dict[tuple[int, datetime], HazardOutcome]:
+    """Collapse outcome per (asset, forecast_ts) from the label table.
 
     A forecast at ts is scored 'collapsed' when a collapse label exists at ts
     (label_value == '1'). No label row at that (asset, ts) → unobserved, so the
     forecast is excluded rather than treated as a negative (methodology §3.2).
-    Returns (collapsed, trough_hours) where trough_hours is the time from the
-    label ts to the trough — here approximated by the label's forward window
-    since labels carry no explicit trough timestamp.
+
+    Times are real, not window literals: a collapsed row carries its
+    realized ``hours_to_trough`` label (unclamped) as the event time, and
+    every row carries a censoring span — the forward evidence actually
+    observed for that asset after ts (last snapshot ts for the asset,
+    bounded by the event cap), which is the honest right-censoring time
+    for a non-event under the event model.
     """
-    out: dict[tuple[int, datetime], tuple[bool, float]] = {}
+    troughs: dict[tuple[int, datetime], float] = {}
+    for label in session.scalars(
+        select(models.Label).where(models.Label.label_type == LABEL_HOURS_TO_TROUGH)
+    ).all():
+        ts = _as_utc(label.ts)
+        if ts is None:
+            continue
+        try:
+            troughs[(label.asset_id, ts)] = float(label.label_value)
+        except (TypeError, ValueError):
+            continue
+    history_end = _asset_history_end(session)
+    out: dict[tuple[int, datetime], HazardOutcome] = {}
     for label in session.scalars(
         select(models.Label).where(models.Label.label_type == "collapse")
     ).all():
         ts = _as_utc(label.ts)
         if ts is None:
             continue
-        out[(label.asset_id, ts)] = (label.label_value == "1", 24.0)
+        end = history_end.get(label.asset_id)
+        span = (
+            min(max((end - ts).total_seconds() / 3600.0, 0.0), EVENT_CAP_HOURS)
+            if end is not None
+            else 0.0
+        )
+        out[(label.asset_id, ts)] = HazardOutcome(
+            collapsed=label.label_value == "1",
+            event_hours=troughs.get((label.asset_id, ts)),
+            censoring_hours=span,
+        )
     return out
+
+
+def _asset_history_end(session: Session) -> dict[int, datetime]:
+    """Last persisted snapshot ts per asset (via its pairs)."""
+    rows = session.execute(
+        select(models.Pair.base_asset_id, func.max(models.MarketSnapshot.ts))
+        .join(models.MarketSnapshot, models.MarketSnapshot.pair_id == models.Pair.id)
+        .group_by(models.Pair.base_asset_id)
+    ).all()
+    out: dict[int, datetime] = {}
+    for asset_id, max_ts in rows:
+        end = _as_utc(max_ts)
+        if end is not None:
+            out[int(asset_id)] = end
+    return out
+
+
+def load_event_resolutions(session: Session, *, as_of: datetime | None = None) -> list[Resolution]:
+    """Resolve every event-framework decision point (spec §2 state machine).
+
+    The graded universe is the (asset, ts) set carrying a
+    ``forward_max_gain_pct`` label — the same universe ``load_entry_rows``
+    builds. Evidence per point: the observed peak gain and its timing
+    (``hours_to_peak``), the label set's peak-confirmation verdict
+    (``collapse_confirmed``), the asset's persisted history end, and
+    terminal lifecycle phases (an asset that reached a DEAD_PHASES phase
+    at or after the decision point with its path observed resolves as
+    no-event at that point, spec §2.2).
+
+    This generalises ``load_unresolved_outcome_count``'s role — unresolved
+    rows withheld from every metric but reported — from the 24 h
+    risk-outcome window to the event cap: instead of a bare count of
+    past-window unevaluated rows, every decision point gets a named
+    state (and censored rows a named cause) via
+    :func:`validation.resolution.classify_resolution`.
+
+    Evidence sufficiency: a forward label exists only where the label
+    engine's density rule passed over the observed window, so presence
+    of the gain label is taken as sufficient evidence for the observed
+    span; the still-accruing tail beyond it is what censoring names.
+    """
+    as_of = _as_utc(as_of) if as_of is not None else datetime.now(UTC)
+    gains: dict[tuple[int, datetime], float] = {}
+    peak_hours: dict[tuple[int, datetime], float] = {}
+    confirmed: dict[tuple[int, datetime], bool] = {}
+    label_types = (LABEL_FORWARD_MAX_GAIN, LABEL_HOURS_TO_PEAK, LABEL_COLLAPSE_CONFIRMED)
+    for label in session.scalars(
+        select(models.Label).where(models.Label.label_type.in_(label_types))
+    ).all():
+        ts = _as_utc(label.ts)
+        if ts is None:
+            continue
+        key = (label.asset_id, ts)
+        if label.label_type == LABEL_COLLAPSE_CONFIRMED:
+            confirmed[key] = label.label_value == "1"
+            continue
+        try:
+            value = float(label.label_value)
+        except (TypeError, ValueError):
+            continue
+        if label.label_type == LABEL_FORWARD_MAX_GAIN:
+            gains[key] = value
+        else:
+            peak_hours[key] = value
+    history_end = _asset_history_end(session)
+    dead_events: dict[int, list[datetime]] = {}
+    for event in session.scalars(select(models.LifecycleEvent)).all():
+        if (event.phase or "") not in DEAD_PHASES:
+            continue
+        event_ts = _as_utc(event.ts)
+        if event_ts is not None:
+            dead_events.setdefault(event.asset_id, []).append(event_ts)
+    cap = timedelta(hours=EVENT_CAP_HOURS)
+    resolutions: list[Resolution] = []
+    for (asset_id, ts), max_gain in sorted(gains.items()):
+        end = history_end.get(asset_id)
+        # Terminal resolution (spec §2.2): a dead-phase transition inside
+        # this point's cap window, with the path observed at least to it.
+        terminal = any(
+            ts <= ets <= ts + cap and (end is None or ets <= end)
+            for ets in dead_events.get(asset_id, [])
+        )
+        resolutions.append(
+            classify_resolution(
+                EventEvidence(
+                    asset_id=asset_id,
+                    decision_ts=ts,
+                    as_of=as_of,
+                    history_end_ts=end,
+                    peak_gain_pct=max_gain,
+                    peak_hours=peak_hours.get((asset_id, ts)),
+                    peak_confirmed=confirmed.get((asset_id, ts), False),
+                    evidence_sufficient=True,
+                    terminal_no_event=terminal,
+                ),
+                gain_threshold=ENTRY_GAIN_THRESHOLD,
+            )
+        )
+    return resolutions
 
 
 def load_ensemble_history(session: Session) -> list[dict[str, Any]]:
@@ -2182,6 +2355,26 @@ def run_harness(
             "every metric and stay unevaluated until the window is backfilled."
         )
 
+    # Event-framework resolution census (spec §2): every event decision
+    # point carries a named state; censored points are counted by cause
+    # beside the blocks that consume them, never silently dropped.
+    event_summary = summarize_resolutions(load_event_resolutions(session))
+    report.database_digest["event_eligible"] = event_summary.eligible
+    report.database_digest["event_resolved"] = event_summary.resolved
+    report.database_digest["event_censored"] = event_summary.censored
+    if event_summary.eligible:
+        causes = ", ".join(
+            f"{cause}={count}" for cause, count in sorted(event_summary.censored_by_cause.items())
+        )
+        report.notes.append(
+            f"event resolutions: {event_summary.resolved_event} resolved_event, "
+            f"{event_summary.resolved_no_event} resolved_no_event, "
+            f"{event_summary.censored} censored "
+            f"({event_summary.censored_share:.1%} of {event_summary.eligible} "
+            f"eligible; {causes or 'no censored rows'}); censored decision "
+            "points are excluded from every event metric"
+        )
+
     report.cells.extend(evaluate_band_outcomes(eval_rows, regime=regime, min_samples=min_samples))
 
     # Live-token stratification: the headline cells are dominated by
@@ -2264,11 +2457,12 @@ def run_harness(
     )
 
     # Forecast probability block. A forecast with NO matching label row is
-    # EXCLUDED, never treated as a negative (methodology §3.2) — the label
-    # tuple is unpacked so a non-collapse (False, ...) is not misread as truthy.
-    # The join key is the forecast's SOURCE FEATURE timestamp (the ts the
-    # forecast was made from), because labels are keyed by their own ts —
-    # joining on the training-run timestamp would (almost) never match.
+    # EXCLUDED, never treated as a negative (methodology §3.2) — the
+    # outcome's collapsed flag is read explicitly so a non-collapse is not
+    # misread as truthy. The join key is the forecast's SOURCE FEATURE
+    # timestamp (the ts the forecast was made from), because labels are
+    # keyed by their own ts — joining on the training-run timestamp would
+    # (almost) never match.
     matched_probs: list[float] = []
     matched_labels: list[float] = []
     for f in forecasts:
@@ -2278,9 +2472,8 @@ def run_harness(
         outcome = forecast_outcomes.get((f.asset_id, key_ts))
         if outcome is None:
             continue  # unobserved — excluded
-        collapsed, _ = outcome
         matched_probs.append(f.p_collapse_24h)
-        matched_labels.append(1.0 if collapsed else 0.0)
+        matched_labels.append(1.0 if outcome.collapsed else 0.0)
     if matched_probs:
         report.cells.extend(
             evaluate_probabilities(
