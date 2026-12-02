@@ -18,7 +18,12 @@ import pytest
 from sqlalchemy import select
 
 from forecast.labels import (
+    CENSORING_CAUSE_CAP_NOT_REACHED,
+    CENSORING_CAUSE_HISTORY_ENDED,
+    CENSORING_CAUSE_THIN_EVIDENCE,
+    CENSORING_CAUSE_UNCONFIRMED_PEAK,
     LABEL_EVENT_CENSORED,
+    LABEL_EVENT_CENSORING_CAUSE,
     LABEL_EVENT_COMPLETE,
     LABEL_EVENT_FORWARD_MAX_DRAWDOWN,
     LABEL_EVENT_HOURS_TO_PEAK,
@@ -228,3 +233,112 @@ def test_censored_point_completes_on_later_run(session):
     session.commit()
     assert counts["skipped_existing_complete"] == 1
     assert counts["completed_events"] == 0
+
+
+# ── Censoring causes (S06 taxonomy, validation-spec §2.3) ──────────────────
+#
+# Every censored point carries an event_censoring_cause row naming why,
+# in the same vocabulary validation/resolution.py grades with. The
+# cause is a per-run diagnosis: rewritten while the point stays
+# censored, deleted with the censored row on completion.
+
+
+def _cause(session, asset_id: int) -> str | None:
+    return _label_value(session, asset_id, T0, LABEL_EVENT_CENSORING_CAUSE)
+
+
+def test_censored_unconfirmed_peak_cause(session):
+    # Still rising at data end: the rise was OBSERVED (the prints cross
+    # +20%) but no peak confirmed — unconfirmed peak, and explicitly
+    # not thin evidence (S06's pinned precedence).
+    points = [(float(h), 1.0 + 0.05 * h) for h in range(49)]
+    asset, _pair, _source = _seed_asset(session, symbol="CAUSEUP", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
+    session.commit()
+    assert counts["censored"] == 1
+    assert counts[CENSORING_CAUSE_UNCONFIRMED_PEAK] == 1
+    assert _cause(session, asset.id) == CENSORING_CAUSE_UNCONFIRMED_PEAK
+    assert _cause(session, asset.id) != CENSORING_CAUSE_THIN_EVIDENCE
+
+
+def test_censored_cap_not_reached_cause(session):
+    # Flat, dense, prints reach the generation hour, cap far away:
+    # the episode is simply still accruing.
+    points = [(float(h), 1.0) for h in range(49)]
+    asset, _pair, _source = _seed_asset(session, symbol="CAUSECAP", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
+    session.commit()
+    assert counts["censored"] == 1
+    assert counts[CENSORING_CAUSE_CAP_NOT_REACHED] == 1
+    assert _cause(session, asset.id) == CENSORING_CAUSE_CAP_NOT_REACHED
+
+
+def test_censored_history_ended_cause(session):
+    # Flat and dense for 48h, then the stream stops; generation runs
+    # 12h later (inside the 24h end-coverage tolerance, so the observed
+    # span still reads dense) with the cap far away: history ended.
+    points = [(float(h), 1.0) for h in range(49)]
+    asset, _pair, _source = _seed_asset(session, symbol="CAUSEEND", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=60))
+    session.commit()
+    assert counts["censored"] == 1
+    assert counts[CENSORING_CAUSE_HISTORY_ENDED] == 1
+    assert _cause(session, asset.id) == CENSORING_CAUSE_HISTORY_ENDED
+
+
+def test_censored_thin_evidence_cause_inside_cap(session):
+    # A 30h hole in the prints (hours 11..39 missing) with the cap
+    # still in the future: a peak could hide in the gap.
+    points = [(float(h), 1.0) for h in range(0, 11)] + [(float(h), 1.0) for h in range(40, 49)]
+    asset, _pair, _source = _seed_asset(session, symbol="CAUSETHIN", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
+    session.commit()
+    assert counts["censored"] == 1
+    assert counts[CENSORING_CAUSE_THIN_EVIDENCE] == 1
+    assert _cause(session, asset.id) == CENSORING_CAUSE_THIN_EVIDENCE
+
+
+def test_censored_thin_evidence_cause_at_cap(session):
+    # Prints stop after 100h and the cap fully elapses: no no-event
+    # claim can be earned on that evidence — censored as thin, never
+    # resolved to event_occurred="0".
+    points = [(float(h), 1.0) for h in range(0, 101, 6)]
+    asset, _pair, _source = _seed_asset(session, symbol="CAUSETHINCAP", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=CAP_HOURS))
+    session.commit()
+    assert counts["censored"] == 1
+    assert counts["completed_no_events"] == 0
+    assert counts[CENSORING_CAUSE_THIN_EVIDENCE] == 1
+    assert _cause(session, asset.id) == CENSORING_CAUSE_THIN_EVIDENCE
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_OCCURRED) is None
+
+
+def test_censoring_cause_row_deleted_on_completion(session):
+    # Run 1: rising, censored with the unconfirmed-peak cause.
+    points = [(float(h), 1.0 + 0.05 * h) for h in range(49)]  # peak 3.4 at +48h
+    asset, pair, source = _seed_asset(session, symbol="CAUSELATE", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
+    session.commit()
+    assert counts["censored"] == 1
+    assert _cause(session, asset.id) == CENSORING_CAUSE_UNCONFIRMED_PEAK
+
+    # Run 2: the peak confirms; the completed set replaces BOTH rows.
+    _add_points(
+        session,
+        pair_id=pair.id,
+        source_id=source.id,
+        points=[(49, 1.5), (50, 1.5), (53, 1.5), (60, 1.5)],
+    )
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=60))
+    session.commit()
+    assert counts["completed_events"] == 1
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_CENSORED) is None
+    assert _cause(session, asset.id) is None
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_COMPLETE) == "1"

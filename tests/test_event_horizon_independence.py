@@ -157,10 +157,19 @@ def test_event_labels_identical_across_forecast_forward_hours(session, monkeypat
         "completed_no_events": 0,
         "censored": 0,
         "skipped_existing_complete": 0,
+        # The censoring-cause breakdown (S06 taxonomy, adopted at
+        # integration): all zero — nothing was censored.
+        "censored_cap_not_reached": 0,
+        "censored_history_ended": 0,
+        "censored_thin_evidence": 0,
+        "censored_unconfirmed_peak": 0,
     }
     assert snapshot_24[LABEL_EVENT_OCCURRED] == ("str", "1")
     assert snapshot_24[LABEL_EVENT_COMPLETE] == ("str", "1")
-    assert len(snapshot_24) == 7  # the full completed-event label set
+    # The full completed-event label set: the 7 core rows plus the
+    # peak-bracket pair (event_peak_bracket_hours,
+    # event_peak_interval_censored) the emitter writes for events.
+    assert len(snapshot_24) == 9
 
     # An absurd 1h window would destroy any logic still coupled to
     # forecast_forward_hours; the event labels must not move at all.

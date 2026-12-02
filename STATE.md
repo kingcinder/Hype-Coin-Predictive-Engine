@@ -140,6 +140,61 @@ or `STATE.md` existed before 2026-09-09.
 - **S10 gate log ABSENT:** `/tmp/s10-targeted.log` no longer exists
   (tmp cleared by the restarts). S10 remains HELD; its targeted-run
   verdict must be produced before any merge of `event/s10-samples`.
+- **S14 exit logic MERGED** (`event/s14-exit` @ 03b3f86 + dedupe
+  9efac04): replay windows default to the cap (fully-observed windows
+  keep exact legacy fixed-slice behavior; unresolved episodes are
+  censored, never zero-graded), exit episodes grade at the cap with
+  live decision logic untouched, and `forecast/cohort_exit.py` gains
+  the compute-only `predicted_peak_exit_signal` (no production
+  consumer, by design — `exit_pacing_enabled` stays False and the
+  social prior stays 1.25, both test-pinned). `falsify_entry_rank.py`
+  keeps its independent 6h MFE horizon with a defensive
+  `forward_hours=24` pin at its replay call (audit §13). S14's
+  duplicate `forecast_event_cap_hours` was deduped at merge — the
+  foundation definition is the single canonical one. 64 tests green
+  on the merged tree (exit signals, exit policy, replay, backtest,
+  config horizon).
+- **S06 censoring-cause taxonomy ADOPTED into the foundation emitter**
+  (integration change, not a merge — S06's module stays unmerged per
+  the predecessor's ruling). `generate_event_labels` now writes an
+  `event_censoring_cause` row beside `event_censored`, values verbatim
+  from validation-spec §2.3 (`censored_unconfirmed_peak` /
+  `censored_thin_evidence` / `censored_history_ended` /
+  `censored_cap_not_reached` — identical to S15's merged
+  `CensoringCause` values, so emitter and grading layer speak one
+  vocabulary). Precedence (integration ruling, S06 semantics):
+  qualifying rise + unconfirmed peak → unconfirmed_peak FIRST (S06's
+  pinned case; outranks thin evidence); cap elapsed without an earned
+  no-event → thin_evidence; cap in future + observed-span density
+  fails → thin_evidence; cap in future + dense + prints reach the
+  generation hour → cap_not_reached; cap in future + dense + prints
+  stopped earlier → history_ended. The cause row is rewritten each
+  run and deleted when the point completes; the counts dict gained
+  per-cause keys. Six tests in tests/test_event_labels.py pin the
+  causes. NOTE for S10's eventual merge: S10's passthrough reads a
+  label type named `censoring_cause`; the foundation's is
+  `event_censoring_cause` — align S10's key at its merge.
+  Label-family verification: 11 of 12 files green on the first pass
+  (incl. the owed tests/test_fast_lane_labels.py and the fixture
+  trio). Two foundation test files pinned the PRE-adoption contract
+  and were updated to it, recorded here rather than silently:
+  tests/test_event_censoring_edges.py asserted a censored point
+  writes EXACTLY [event_censored] — now asserts exactly
+  {event_censored, event_censoring_cause} with the cause in the
+  taxonomy, plus a per-test expected cause for all six edges
+  (flat→cap_not_reached, cap-elapsed-thin→thin_evidence,
+  30%-fall→unconfirmed_peak, at-peak→unconfirmed_peak,
+  no-forward-rows→cap_not_reached, rerun→cap_not_reached with
+  exactly-one-cause-row idempotence); its _COMPLETED_LABEL_TYPES also
+  gained the two peak-bracket types it was missing.
+  tests/test_event_horizon_independence.py asserted the exact 4-key
+  counts dict (now carries the 4 zero cause keys) and a
+  completed-event snapshot of 7 rows — the emitter's completed set
+  has been 9 since the peak-bracket rows landed (foundation), so
+  that expectation was stale independent of this adoption; updated
+  to 9 with the set named. No implementation change resulted from
+  either failure — both were contract assertions, verified against
+  the emitter source. Design doc §1/§2/§6 + appendix updated.
 
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 

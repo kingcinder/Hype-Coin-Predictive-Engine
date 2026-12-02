@@ -55,7 +55,7 @@ From a decision point (a feature snapshot at time `t0`, entry price `p0`):
 |---|---|---|
 | **Completed — event** | Qualifying rise occurred AND peak confirmed | full event label set, `event_complete="1"` |
 | **Completed — no event** | `t0 + cap <= now`, no qualifying rise, forward evidence sufficient over the whole span (reused `forward_evidence_sufficient` with `window=cap`) | `event_occurred="0"`, `event_complete="1"` |
-| **Censored** | Anything else: still rising, peak unconfirmed, cap not yet elapsed, data ended early, or evidence too thin to claim no-event | `event_censored="1"` only |
+| **Censored** | Anything else: still rising, peak unconfirmed, cap not yet elapsed, data ended early, or evidence too thin to claim no-event | `event_censored="1"` plus an `event_censoring_cause` row naming why (S06 taxonomy, validation-spec §2.3: `censored_unconfirmed_peak` / `censored_thin_evidence` / `censored_history_ended` / `censored_cap_not_reached`) |
 
 Censoring is explicit (a row), unlike the 24h labels where a censored zero
 is represented by absence — because the deploy census must *count* censored
@@ -89,6 +89,7 @@ Generator: `generate_event_labels(session, decision_ts=None) -> dict` in
 | `event_forward_max_drawdown_pct` | float ≤ 0 | min over whole scan, from entry |
 | `event_complete` | `"1"` | point resolved (event or no-event) |
 | `event_censored` | `"1"` | point right-censored (replaces itself with the completed set on resolution) |
+| `event_censoring_cause` | cause string | why the point is censored (S06 taxonomy, validation-spec §2.3); written only beside `event_censored`, rewritten each run, deleted on completion |
 
 Completed no-event points also carry `event_forward_max_drawdown_pct`
 (needed to train the `p_collapse_cap` classifier across all completed
@@ -223,16 +224,24 @@ weights 0.45/0.30/0.25.
 **Chosen (new):** cap 1008h, model version `gbm-hist-v2-event`, the
 `event_*` label type names, log-scale lead map over [0.75h, 1008h],
 per-sample resolution-time purge.
+**Adopted at integration:** the S06 censoring-cause taxonomy
+(validation-spec §2.3 names verbatim — `censored_unconfirmed_peak`,
+`censored_thin_evidence`, `censored_history_ended`,
+`censored_cap_not_reached`) as the `event_censoring_cause` label,
+written by the foundation emitter beside `event_censored` (S06's own
+module was not merged; the foundation emitter is the single label
+writer, and the grading layer's `validation/resolution.py` already
+carries the same values).
 
 ## Appendix: Build streams and status
 
 | Stream | Scope | Status |
 |---|---|---|
-| Labels | Event label generation (`generate_event_labels` in `forecast/labels.py`): event definition, resolution states, and the `event_*` label types in section 2 | in progress |
-| Forecaster | Event forecaster (`EventForecastEngine` in `forecast/event_engine.py`, model version `gbm-hist-v2-event`): `p_event`, `expected_hours_to_peak`, `expected_peak_gain_pct`, `p_collapse_cap`, forecast rows and migration 0044 | in progress |
-| Scoring + validation | `research_priority_event` in `scoring/formulas.py` and the validation layer in `validation/harness.py` (`EventRow`, `load_event_rows`, `load_event_label_census`, `evaluate_event_outcomes`) in section 4 | in progress |
-| Test support | Tests covering the labels, forecaster, scoring, and validation streams | in progress |
-| Deploy support | Deployment support for the event-based layer | in progress |
+| Labels | Event label generation (`generate_event_labels` in `forecast/labels.py`): event definition, resolution states, and the `event_*` label types in section 2 | landed (foundation); S06 cause taxonomy adopted at integration |
+| Forecaster | Event forecaster (`EventForecastEngine` in `forecast/event_engine.py`, model version `gbm-hist-v2-event`): `p_event`, `expected_hours_to_peak`, `expected_peak_gain_pct`, `p_collapse_cap`, forecast rows and migration 0044 | landed (foundation) |
+| Scoring + validation | `research_priority_event` in `scoring/formulas.py` and the validation layer in `validation/harness.py` (`EventRow`, `load_event_rows`, `load_event_label_census`, `evaluate_event_outcomes`) in section 4 | landed (foundation); S15 resolution state machine + S16 grading cells (library) merged at integration |
+| Test support | Tests covering the labels, forecaster, scoring, and validation streams | landed; fixture-seam rewire of `tests/test_event_fixtures.py` owed at the gates stage |
+| Deploy support | Deployment support for the event-based layer | runbook landed (`docs/event-deploy-runbook-2026-12-02.md`); deploy itself pending the full gate |
 
 ## 7. Sub-hourly fast lane
 

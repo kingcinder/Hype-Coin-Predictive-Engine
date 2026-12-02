@@ -12,9 +12,11 @@ implementation would most plausibly write a lie:
   than the 50% confirmation fraction, or no fall at all) before the
   data ran out.
 
-In every case below the ONLY row written for the decision point must
-be ``event_censored="1"``: no ``event_occurred`` (either value), no
-``event_complete``, and none of the completed-event measurements.
+In every case below the ONLY rows written for the decision point must
+be ``event_censored="1"`` plus its ``event_censoring_cause`` row (the
+S06 taxonomy adopted at integration — a censored point names why): no
+``event_occurred`` (either value), no ``event_complete``, and none of
+the completed-event measurements.
 """
 
 from __future__ import annotations
@@ -24,13 +26,20 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from forecast.labels import (
+    CENSORING_CAUSE_CAP_NOT_REACHED,
+    CENSORING_CAUSE_HISTORY_ENDED,
+    CENSORING_CAUSE_THIN_EVIDENCE,
+    CENSORING_CAUSE_UNCONFIRMED_PEAK,
     LABEL_EVENT_CENSORED,
+    LABEL_EVENT_CENSORING_CAUSE,
     LABEL_EVENT_COMPLETE,
     LABEL_EVENT_FORWARD_MAX_DRAWDOWN,
     LABEL_EVENT_HOURS_TO_PEAK,
     LABEL_EVENT_HOURS_TO_TROUGH,
     LABEL_EVENT_OCCURRED,
+    LABEL_EVENT_PEAK_BRACKET,
     LABEL_EVENT_PEAK_GAIN,
+    LABEL_EVENT_PEAK_INTERVAL_CENSORED,
     LABEL_EVENT_POST_PEAK_DRAWDOWN,
     generate_event_labels,
 )
@@ -47,11 +56,20 @@ T0 = datetime(2026, 5, 1, 0, 0)  # naive for SQLite compatibility
 CAP_HOURS = 1008
 
 # Every label type a completed point can carry. A censored point must
-# carry NONE of these — only ``event_censored``.
+# carry NONE of these — only ``event_censored`` and its cause row.
+
+_CENSORING_CAUSES = (
+    CENSORING_CAUSE_CAP_NOT_REACHED,
+    CENSORING_CAUSE_HISTORY_ENDED,
+    CENSORING_CAUSE_THIN_EVIDENCE,
+    CENSORING_CAUSE_UNCONFIRMED_PEAK,
+)
 _COMPLETED_LABEL_TYPES = (
     LABEL_EVENT_OCCURRED,
     LABEL_EVENT_HOURS_TO_PEAK,
     LABEL_EVENT_PEAK_GAIN,
+    LABEL_EVENT_PEAK_BRACKET,
+    LABEL_EVENT_PEAK_INTERVAL_CENSORED,
     LABEL_EVENT_HOURS_TO_TROUGH,
     LABEL_EVENT_POST_PEAK_DRAWDOWN,
     LABEL_EVENT_FORWARD_MAX_DRAWDOWN,
@@ -140,9 +158,9 @@ def _label_value(session, asset_id: int, ts: datetime, label_type: str) -> str |
 
 
 def _assert_censored_only(session, asset_id: int, counts: dict) -> None:
-    """The point resolved as censored and ONLY censored: exactly one
-    label row, the censored row, and no completed-state claim at all —
-    in particular no ``event_occurred="0"``."""
+    """The point resolved as censored and ONLY censored: exactly the
+    censored row plus its censoring-cause row, and no completed-state
+    claim at all — in particular no ``event_occurred="0"``."""
     assert counts["censored"] == 1
     assert counts["completed_events"] == 0
     assert counts["completed_no_events"] == 0
@@ -150,7 +168,17 @@ def _assert_censored_only(session, asset_id: int, counts: dict) -> None:
     for label_type in _COMPLETED_LABEL_TYPES:
         assert _label_value(session, asset_id, T0, label_type) is None, label_type
     rows = _label_rows(session, asset_id, T0)
-    assert [row.label_type for row in rows] == [LABEL_EVENT_CENSORED]
+    assert sorted(row.label_type for row in rows) == [
+        LABEL_EVENT_CENSORED,
+        LABEL_EVENT_CENSORING_CAUSE,
+    ]
+    cause = _label_value(session, asset_id, T0, LABEL_EVENT_CENSORING_CAUSE)
+    assert cause in _CENSORING_CAUSES
+    assert counts[cause] == 1
+
+
+def _assert_cause(session, asset_id: int, expected: str) -> None:
+    assert _label_value(session, asset_id, T0, LABEL_EVENT_CENSORING_CAUSE) == expected
 
 
 def test_flat_price_before_cap_elapsed_is_censored_not_no_event(session):
@@ -165,6 +193,7 @@ def test_flat_price_before_cap_elapsed_is_censored_not_no_event(session):
     counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
     session.commit()
     _assert_censored_only(session, asset.id, counts)
+    _assert_cause(session, asset.id, CENSORING_CAUSE_CAP_NOT_REACHED)
 
 
 def test_cap_elapsed_but_evidence_stops_halfway_is_censored_not_no_event(session):
@@ -181,6 +210,7 @@ def test_cap_elapsed_but_evidence_stops_halfway_is_censored_not_no_event(session
     counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=CAP_HOURS))
     session.commit()
     _assert_censored_only(session, asset.id, counts)
+    _assert_cause(session, asset.id, CENSORING_CAUSE_THIN_EVIDENCE)
 
 
 def test_rise_with_only_30pct_fall_from_peak_is_censored_peak_unconfirmed(session):
@@ -203,6 +233,7 @@ def test_rise_with_only_30pct_fall_from_peak_is_censored_peak_unconfirmed(sessio
     counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=10))
     session.commit()
     _assert_censored_only(session, asset.id, counts)
+    _assert_cause(session, asset.id, CENSORING_CAUSE_UNCONFIRMED_PEAK)
 
 
 def test_rise_still_at_peak_at_data_end_is_censored(session):
@@ -226,13 +257,15 @@ def test_rise_still_at_peak_at_data_end_is_censored(session):
     counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
     session.commit()
     _assert_censored_only(session, asset.id, counts)
+    _assert_cause(session, asset.id, CENSORING_CAUSE_UNCONFIRMED_PEAK)
 
 
 def test_no_forward_rows_at_all_writes_censored_row(session):
     # (5) Contract, as implemented in generate_event_labels: a decision
     # point WITH an entry snapshot at-or-before t0 but NO forward rows
     # (t0 < ts <= t0 + cap) is NOT skipped silently — it falls through
-    # to the censored branch and writes exactly one event_censored row.
+    # to the censored branch and writes the event_censored row plus its
+    # cause row (cap_not_reached: nothing observed, window accruing).
     # (The generator's silent `continue` fires only when there is no
     # entry snapshot at all, which is not this case: the snapshot at
     # t0 itself is the entry print, it just is not a forward row.)
@@ -243,14 +276,15 @@ def test_no_forward_rows_at_all_writes_censored_row(session):
     counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=48))
     session.commit()
     _assert_censored_only(session, asset.id, counts)
+    _assert_cause(session, asset.id, CENSORING_CAUSE_CAP_NOT_REACHED)
 
 
 def test_censored_point_rerun_yields_exactly_one_censored_row(session):
     # (6) Idempotence on the censored state: a censored point is not
     # "complete", so a second run re-enters the censored branch — it
-    # must upsert the same row, not stack a duplicate. After two runs
-    # there is exactly one event_censored row (and still no other
-    # label row) for the point.
+    # must upsert the same rows, not stack duplicates. After two runs
+    # there is exactly one event_censored row (and exactly one cause
+    # row beside it) for the point.
     points = [(float(h), 1.0) for h in range(0, 49, 6)]
     asset, _pair, _source = _seed_asset(session, symbol="TWICE", points=points)
     session.commit()
@@ -268,4 +302,11 @@ def test_censored_point_rerun_yields_exactly_one_censored_row(session):
     ]
     assert len(censored_rows) == 1
     assert censored_rows[0].label_value == "1"
+    cause_rows = [
+        row
+        for row in _label_rows(session, asset.id, T0)
+        if row.label_type == LABEL_EVENT_CENSORING_CAUSE
+    ]
+    assert len(cause_rows) == 1
     _assert_censored_only(session, asset.id, counts_second)
+    _assert_cause(session, asset.id, CENSORING_CAUSE_CAP_NOT_REACHED)

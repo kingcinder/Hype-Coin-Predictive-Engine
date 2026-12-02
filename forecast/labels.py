@@ -757,6 +757,17 @@ LABEL_EVENT_POST_PEAK_DRAWDOWN = "event_post_peak_drawdown_pct"
 LABEL_EVENT_FORWARD_MAX_DRAWDOWN = "event_forward_max_drawdown_pct"
 LABEL_EVENT_COMPLETE = "event_complete"
 LABEL_EVENT_CENSORED = "event_censored"
+LABEL_EVENT_CENSORING_CAUSE = "event_censoring_cause"
+
+# Censoring causes (validation-spec.md §2.3, verbatim — the same values
+# validation/resolution.py's CensoringCause carries, so the label layer
+# and the grading layer name a censored point's state identically).
+# Adopted from S06's taxonomy at integration; S06's own module was not
+# merged (the foundation emitter is the single label writer).
+CENSORING_CAUSE_CAP_NOT_REACHED = "censored_cap_not_reached"
+CENSORING_CAUSE_HISTORY_ENDED = "censored_history_ended"
+CENSORING_CAUSE_THIN_EVIDENCE = "censored_thin_evidence"
+CENSORING_CAUSE_UNCONFIRMED_PEAK = "censored_unconfirmed_peak"
 LABEL_EVENT_PEAK_BRACKET = "event_peak_bracket_hours"
 LABEL_EVENT_PEAK_INTERVAL_CENSORED = "event_peak_interval_censored"
 
@@ -802,9 +813,7 @@ def event_evidence_sufficient(
     start_utc = ensure_utc(start)
     end = start_utc + timedelta(hours=cap_hours)
     max_gap = timedelta(hours=EVENT_EVIDENCE_MAX_GAP_HOURS)
-    stamps = sorted(
-        ensure_utc(ts) for ts in timestamps if start_utc < ensure_utc(ts) <= end
-    )
+    stamps = sorted(ensure_utc(ts) for ts in timestamps if start_utc < ensure_utc(ts) <= end)
     if not stamps:
         return False
     if stamps[0] > start_utc + max_gap:
@@ -812,8 +821,7 @@ def event_evidence_sufficient(
     if stamps[-1] < end - max_gap:
         return False
     return all(
-        later - earlier <= max_gap
-        for earlier, later in zip(stamps, stamps[1:], strict=False)
+        later - earlier <= max_gap for earlier, later in zip(stamps, stamps[1:], strict=False)
     )
 
 
@@ -891,19 +899,67 @@ def event_peak_bracket_hours(
 
 
 def _delete_event_censored(session: Session, *, asset_id: int, ts: datetime) -> None:
-    """Remove the ``event_censored`` row for a point that has resolved:
-    on completion the censored row replaces itself with the completed
-    label set (design §1)."""
-    row = session.scalar(
+    """Remove the censored rows for a point that has resolved: on
+    completion the ``event_censored`` row and its ``event_censoring_cause``
+    row replace themselves with the completed label set (design §1)."""
+    rows = session.scalars(
         select(models.Label).where(
             models.Label.asset_id == asset_id,
             models.Label.ts == ts,
-            models.Label.label_type == LABEL_EVENT_CENSORED,
+            models.Label.label_type.in_([LABEL_EVENT_CENSORED, LABEL_EVENT_CENSORING_CAUSE]),
         )
-    )
-    if row is not None:
+    ).all()
+    for row in rows:
         session.delete(row)
+    if rows:
         session.flush()
+
+
+def _event_censoring_cause(
+    *,
+    qualifying: bool,
+    cap_elapsed: bool,
+    forward_points: list[tuple[datetime, float]],
+    start: datetime,
+    generation_ts: datetime,
+) -> str:
+    """Why a censored point is censored (S06 taxonomy, validation-spec §2.3).
+
+    Precedence, by the label layer's semantics:
+
+    - a qualifying rise was OBSERVED but its peak never confirmed ->
+      ``censored_unconfirmed_peak``. The crossing is a fact on the
+      prints; the density rule governs no-event claims, not observed
+      crossings, so this cause outranks thin evidence (S06's pinned
+      case).
+    - the cap elapsed yet the point earned no no-event claim ->
+      ``censored_thin_evidence``: the only way to reach the censored
+      branch with the cap behind is failing the evidence gate.
+    - cap still in the future, and the evidence over the OBSERVED span
+      is too gappy for a peak to be ruled in or out ->
+      ``censored_thin_evidence``.
+    - cap still in the future, evidence dense, and prints reach the
+      generation hour -> ``censored_cap_not_reached``: the episode is
+      simply still accruing.
+    - cap still in the future, evidence dense over the observed span,
+      but prints stopped before the generation hour ->
+      ``censored_history_ended``: the asset's stream ended under the
+      point.
+    """
+    if qualifying:
+        return CENSORING_CAUSE_UNCONFIRMED_PEAK
+    if cap_elapsed:
+        return CENSORING_CAUSE_THIN_EVIDENCE
+    if not forward_points:
+        return CENSORING_CAUSE_CAP_NOT_REACHED
+    elapsed_hours = (generation_ts - start).total_seconds() / 3600.0
+    if elapsed_hours > 0 and not event_evidence_sufficient(
+        [ts for ts, _ in forward_points], start=start, cap_hours=elapsed_hours
+    ):
+        return CENSORING_CAUSE_THIN_EVIDENCE
+    if forward_points[-1][0] >= generation_ts:
+        return CENSORING_CAUSE_CAP_NOT_REACHED
+    return CENSORING_CAUSE_HISTORY_ENDED
 
 
 def generate_event_labels(
@@ -932,7 +988,9 @@ def generate_event_labels(
       rise, and ``event_evidence_sufficient`` over the whole cap ->
       ``event_occurred="0"``, ``event_forward_max_drawdown_pct`` and
       ``event_complete="1"``;
-    - censored (anything else): ONLY ``event_censored="1"``.
+    - censored (anything else): ``event_censored="1"`` plus an
+      ``event_censoring_cause`` row naming why (S06 taxonomy,
+      validation-spec §2.3 — see :func:`_event_censoring_cause`).
 
     Peak-time precision: ``event_hours_to_peak`` on an hourly path
     is the argmax print time; the true peak lies somewhere in the
@@ -953,7 +1011,8 @@ def generate_event_labels(
 
     Returns a counts dict of DECISION POINTS by outcome (not rows
     written): ``completed_events``, ``completed_no_events``,
-    ``censored`` and ``skipped_existing_complete``.
+    ``censored`` and ``skipped_existing_complete``, plus one key per
+    censoring cause breaking the censored count down by cause.
     """
     settings = get_settings()
     # Strip timezone for SQLite compatibility, as in
@@ -968,6 +1027,10 @@ def generate_event_labels(
         "completed_no_events": 0,
         "censored": 0,
         "skipped_existing_complete": 0,
+        CENSORING_CAUSE_CAP_NOT_REACHED: 0,
+        CENSORING_CAUSE_HISTORY_ENDED: 0,
+        CENSORING_CAUSE_THIN_EVIDENCE: 0,
+        CENSORING_CAUSE_UNCONFIRMED_PEAK: 0,
     }
 
     feature_rows = session.execute(
@@ -1098,8 +1161,18 @@ def generate_event_labels(
             _delete_event_censored(session, asset_id=asset_id, ts=t0_naive)
             counts["completed_no_events"] += 1
         else:
-            # Right-censored: ONLY the censored row — never an
-            # event_occurred claim the data cannot yet support.
+            # Right-censored: the censored row plus its censoring-cause
+            # row — never an event_occurred claim the data cannot yet
+            # support. The cause is a per-run diagnosis (S06 taxonomy):
+            # it is rewritten on every run while the point stays
+            # censored and deleted with the censored row on completion.
+            cause = _event_censoring_cause(
+                qualifying=qualifying,
+                cap_elapsed=t0_utc + cap <= decision_utc,
+                forward_points=forward_points,
+                start=t0_utc,
+                generation_ts=decision_utc,
+            )
             upsert_label(
                 session,
                 asset_id=asset_id,
@@ -1109,7 +1182,17 @@ def generate_event_labels(
                 decision_ts=decision_naive,
                 source=source,
             )
+            upsert_label(
+                session,
+                asset_id=asset_id,
+                ts=t0_naive,
+                label_type=LABEL_EVENT_CENSORING_CAUSE,
+                label_value=cause,
+                decision_ts=decision_naive,
+                source=source,
+            )
             counts["censored"] += 1
+            counts[cause] += 1
 
     session.flush()
     return counts
