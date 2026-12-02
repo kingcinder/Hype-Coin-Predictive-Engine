@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from common.config import get_settings
 from common.enums import AlertState, AlertType, RiskBand
+from common.forecast_denomination import collapse_feature_value
 from common.logging import get_logger
 from common.time import utc_now
 from engine.price_stream import PriceUpdate, broadcast_price
@@ -166,7 +167,10 @@ class ScoringEngine:
             # It stays None when the blend fails and the row is rule-only.
             write_weights: dict[str, float] | None = None
             try:
-                ml_score = raw.get("collapse_probability_24h")
+                # Denomination-aware (S19): the ML blend reads whichever
+                # collapse feature the factory sourced — event-denominated
+                # for v2 forecasts, legacy 24h for v1.
+                ml_score, _ml_denomination = collapse_feature_value(raw)
                 h_score = raw.get("ignition_signal")
 
                 # Cross-source signal fusion: boost confidence when
@@ -225,7 +229,7 @@ class ScoringEngine:
             # Derive the ML-specific risk band from the collapse probability
             # so the ML scorer gets independent outcome feedback.
             ml_risk_band: str | None = None
-            ml_collapse_prob = raw.get("collapse_probability_24h")
+            ml_collapse_prob, _ml_band_denomination = collapse_feature_value(raw)
             if ml_collapse_prob is not None:
                 try:
                     ml_risk_band = band_from_collapse_probability(

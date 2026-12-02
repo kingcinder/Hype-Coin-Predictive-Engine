@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from common.config import get_settings
 from common.enums import RiskBand
+from common.forecast_denomination import collapse_feature_key, collapse_feature_value
 from risk_engine.rules import assess_risk, band_from_collapse_probability
 
 if TYPE_CHECKING:
@@ -98,14 +99,20 @@ def compute_scores(
     # as documented below; research_priority no longer reads it — Task 10).
     final_band = risk_assessment.band
     risk_reasons = list(risk_assessment.reasons)
-    if "collapse_probability_24h" in _assess_features:
-        _p_collapse = float(_assess_features["collapse_probability_24h"])
+    # Denomination-aware (S19): the event-denominated feature supersedes
+    # the legacy 24h one; the floor applies to whichever the factory
+    # actually sourced, and the reason names the event horizon when the
+    # probability is event-denominated instead of implying a 24h window.
+    _floor_collapse, _floor_denomination = collapse_feature_value(_assess_features)
+    if _floor_collapse is not None:
+        _p_collapse = float(_floor_collapse)
         ml_band = band_from_collapse_probability(_p_collapse, session=session)
         if _BAND_SEVERITY[ml_band] > _BAND_SEVERITY[final_band]:
             final_band = ml_band
+            _basis = " (event horizon)" if _floor_denomination == "event" else ""
             risk_reasons.append(
                 "Band floored by forecast model: "
-                f"{_p_collapse:.0%} collapse probability maps to {ml_band.value}"
+                f"{_p_collapse:.0%} collapse probability{_basis} maps to {ml_band.value}"
             )
     # E1: the honest coverage set is the union of factory-flagged missing
     # features and the inputs that silently hit their rule-engine default
@@ -135,7 +142,10 @@ def compute_scores(
     withdrawal_signal = features.get("liquidity_withdrawal_signal", 0.0)
     lp_removal_signal = features.get("lp_removal_signal", 0.0)
     recidivism = features.get("recidivism_score", 0.0)
-    collapse_probability = features.get("collapse_probability_24h", 0.0)
+    # Denomination-aware (S19): prefer the event-denominated collapse
+    # feature; fall back to the legacy 24h feature, then to 0.0.
+    _collapse_value, collapse_denomination = collapse_feature_value(features)
+    collapse_probability = _collapse_value if _collapse_value is not None else 0.0
     lifecycle_phase = features.get("lifecycle_phase", 1.0)
     catalyst_proximity = features.get("catalyst_proximity_hours", 168.0)
     cluster_growth = features.get("narrative_cluster_growth_7d", 0.0)
@@ -345,7 +355,9 @@ def compute_scores(
         "liquidity_withdrawal_signal": clamp(withdrawal_signal * 100.0),
         "lp_removal_signal": clamp(lp_removal_signal * 100.0),
         "recidivism": recidivism,
-        "collapse_probability_24h": clamp(collapse_probability * 100.0),
+        # The component is reported under the key matching the
+        # denomination it was actually sourced from (S19).
+        collapse_feature_key(collapse_denomination): clamp(collapse_probability * 100.0),
         "catalyst_proximity_hours": catalyst_proximity,
         "narrative_cluster_growth_7d": clamp(cluster_growth * 10.0),
         "shill_channel_diversity": channel_diversity,
