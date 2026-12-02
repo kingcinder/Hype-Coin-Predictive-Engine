@@ -237,6 +237,60 @@ or `STATE.md` existed before 2026-09-09.
   (environment kills, zero failures in everything that finished) —
   the S08 pre-merge gate run and the gates-stage full run must
   close them for both branches.
+- **S05 evidence density MERGED + COMPOSITION ADJUDICATED**
+  (`event/s05-density` @ 0f8f09d; merge + integration-resolution
+  commit). S05 branched off 575cef3 and independently created
+  `event_evidence_sufficient(timestamps, *, start, end)` — the same
+  name the foundation had already given its interim predicate
+  `(timestamps, *, start, cap_hours)` (fixed 24h max-gap rule). The
+  auto-merge left both definitions standing, the foundation's
+  shadowing S05's. RULING: S05's span+cadence semantics are the
+  successor (its brief was exactly this redesign; the foundation's
+  was the interim form) — the foundation definition and its
+  `EVENT_EVIDENCE_MAX_GAP_HOURS` constant are retired, S05's is the
+  single definition. Call sites reconciled to pass the episode's
+  true resolution point as `end`, per the landing note's check:
+  the no-event gate passes `end = t0 + cap` (a no-event claim's
+  span IS the whole cap); the censoring-cause helper passes
+  `end = <last forward print>` (the observed span — see the
+  arbitration note below); the legacy
+  `forward_evidence_sufficient` window form delegates as S05
+  shipped it, so all four legacy generator paths and
+  ingestion/coverage.py inherit with zero call-site changes.
+  Composition verified from source: zeros gated by span+cadence,
+  positives ungated, no double-gating (one predicate, one gate per
+  claim). tests/test_event_density.py (the foundation's predicate
+  suite) ported to the `end=` form — all eight verdicts re-derived
+  under S05 semantics BEFORE porting and none flipped (holes/edges
+  fail under both rules; the uniform-24h-cadence case passes by
+  cadence-relativity); its docstring records the supersession.
+  Post-merge arbitration (13-file label family): two failures, both
+  diagnosed to rule-semantics (not bugs) and resolved — (1) the
+  cause helper initially judged density to the GENERATION hour;
+  under S05's strict tail test a stream that printed hourly for
+  48h then stopped read as thin_evidence, where the foundation's
+  24h end-coverage tolerance had read it as history_ended. The
+  density claim's span is the OBSERVED span, so the helper now
+  passes end = last forward print (a dense-to-its-last-print
+  stream is history-ended; a sparse observed span is still thin).
+  (2) test_event_fixture_slow's gap test pinned the retired
+  count/quartile rule (35h gap passed on 299 stamps); under S05
+  the gap is a cadence-local hole and FAILS the 624h span — the
+  redesign's designed flip, verbatim in S05's landing note. The
+  test was rewritten to pin the successor semantics (gap breaks
+  the observed span; the pre-gap span still earns; the full-cap
+  span still fails) and renamed accordingly; the fixture's event
+  tests were untouched and stayed green (positives ungated).
+- **S08 pre-merge gate — PARTIAL (running).** mypy on S08's
+  forecast/engine.py: clean. tests/test_forecast_inference.py on
+  the S08 branch: GREEN (EXIT=0). tests/test_forecast.py (30 tests)
+  was environment-killed twice (VM restarts at ~98m and ~115m;
+  11 tests in, zero failures, on the second kill) and is being
+  re-run in chunks on the fresh box: the two shared-debt tests
+  first (test_forecast_engine_trains_and_predicts_collapse,
+  test_phase_conditioned_hazards — both live in this file), then
+  the remaining 28 deselected. S08 does not merge until every
+  chunk is green.
 
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 

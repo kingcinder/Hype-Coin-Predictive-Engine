@@ -1,11 +1,13 @@
 """Evidence-density predicate for EVENT no-event claims.
 
-``event_evidence_sufficient`` is a GAP predicate, not a count
-predicate: a no-event claim is earned iff no unobserved gap in the
-forward span exceeds 24h (with start and end coverage within 24h of
-the span edges). A qualifying rise that fully reversed inside a
-single <=24h gap is the accepted residual risk; anything longer
-could hide an entire event.
+``event_evidence_sufficient`` judges a no-event claim against the
+span the claim covers and the cadence the path itself demonstrates
+(S05 redesign, adopted at integration — it supersedes the
+foundation's fixed-24h-gap form of this predicate; the scenarios
+below were re-verified verdict-by-verdict under the new semantics
+and none flipped: holes and edge failures fail under both rules,
+and the uniform-24h-cadence case passes under the new rule by
+cadence-relativity rather than by the old absolute ceiling).
 """
 
 from __future__ import annotations
@@ -43,33 +45,43 @@ def _stamps(offsets_hours: list[float]) -> list[datetime]:
 
 def test_dense_6h_cadence_over_full_cap_is_sufficient():
     offsets = [float(h) for h in range(6, CAP_HOURS + 1, 6)]
-    assert event_evidence_sufficient(_stamps(offsets), start=T0, cap_hours=CAP_HOURS)
+    assert event_evidence_sufficient(
+        _stamps(offsets), start=T0, end=T0 + timedelta(hours=CAP_HOURS)
+    )
 
 
 def test_single_30h_gap_mid_span_is_insufficient():
     offsets = [float(h) for h in range(6, 499, 6)]
     offsets += [float(h) for h in range(528, CAP_HOURS + 1, 6)]  # 498 -> 528: 30h gap
-    assert not event_evidence_sufficient(_stamps(offsets), start=T0, cap_hours=CAP_HOURS)
+    assert not event_evidence_sufficient(
+        _stamps(offsets), start=T0, end=T0 + timedelta(hours=CAP_HOURS)
+    )
 
 
 def test_gap_of_exactly_24h_is_sufficient():
     offsets = [float(h) for h in range(24, CAP_HOURS + 1, 24)]
-    assert event_evidence_sufficient(_stamps(offsets), start=T0, cap_hours=CAP_HOURS)
+    assert event_evidence_sufficient(
+        _stamps(offsets), start=T0, end=T0 + timedelta(hours=CAP_HOURS)
+    )
 
 
 def test_coverage_ending_30h_before_cap_end_is_insufficient():
     offsets = [float(h) for h in range(6, CAP_HOURS - 30 + 1, 6)]  # last at cap - 30h
     assert offsets[-1] == CAP_HOURS - 30
-    assert not event_evidence_sufficient(_stamps(offsets), start=T0, cap_hours=CAP_HOURS)
+    assert not event_evidence_sufficient(
+        _stamps(offsets), start=T0, end=T0 + timedelta(hours=CAP_HOURS)
+    )
 
 
 def test_first_snapshot_at_start_plus_25h_is_insufficient():
     offsets = [float(h) for h in range(25, CAP_HOURS + 1, 6)]
-    assert not event_evidence_sufficient(_stamps(offsets), start=T0, cap_hours=CAP_HOURS)
+    assert not event_evidence_sufficient(
+        _stamps(offsets), start=T0, end=T0 + timedelta(hours=CAP_HOURS)
+    )
 
 
 def test_empty_is_insufficient():
-    assert not event_evidence_sufficient([], start=T0, cap_hours=CAP_HOURS)
+    assert not event_evidence_sufficient([], start=T0, end=T0 + timedelta(hours=CAP_HOURS))
 
 
 # ── Integration via generate_event_labels ────────────────────────────
@@ -147,9 +159,7 @@ def test_flat_with_30h_hole_mid_cap_is_censored_not_no_event(session):
     # (498h -> 528h): a +20% rise could have happened and reversed
     # unobserved inside that hole, so the point is CENSORED.
     hole = {504.0, 510.0, 516.0, 522.0}
-    points = [
-        (float(h), 1.0) for h in range(0, CAP_HOURS + 1, 6) if float(h) not in hole
-    ]
+    points = [(float(h), 1.0) for h in range(0, CAP_HOURS + 1, 6) if float(h) not in hole]
     asset = _seed_asset(session, symbol="HOLE", points=points)
     session.commit()
     counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=CAP_HOURS))

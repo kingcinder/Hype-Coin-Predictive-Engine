@@ -867,58 +867,9 @@ CENSORING_CAUSE_UNCONFIRMED_PEAK = "censored_unconfirmed_peak"
 LABEL_EVENT_PEAK_BRACKET = "event_peak_bracket_hours"
 LABEL_EVENT_PEAK_INTERVAL_CENSORED = "event_peak_interval_censored"
 
-# Max tolerable unobserved gap for an EVENT no-event claim: a
-# qualifying rise that fully reversed inside a single <=24h gap is
-# the accepted residual risk; anything longer could hide an event.
-EVENT_EVIDENCE_MAX_GAP_HOURS = 24.0
-
 # A peak-collapse crossing is negated only by a recovery inside this
 # window — the same 4h window as forecast.harvest._COLLAPSE_RECOVERY_WINDOW.
 _EVENT_PEAK_RECOVERY_WINDOW = timedelta(hours=4)
-
-
-def event_evidence_sufficient(
-    timestamps: Iterable[datetime],
-    *,
-    start: datetime,
-    cap_hours: float,
-) -> bool:
-    """Whether forward snapshots earn an EVENT no-event claim.
-
-    For event semantics the question is not how many snapshots exist
-    but whether a +20% rise could have happened UNOBSERVED: that is a
-    GAP question, not a count question. ``timestamps`` are the forward
-    snapshot times in ``(start, start + cap_hours]``. Returns True iff
-    at least one snapshot exists, the first forward snapshot is at or
-    before ``start + EVENT_EVIDENCE_MAX_GAP_HOURS``, every consecutive
-    gap between forward snapshots is at most
-    ``EVENT_EVIDENCE_MAX_GAP_HOURS``, and the last forward snapshot is
-    at or after ``start + cap_hours - EVENT_EVIDENCE_MAX_GAP_HOURS``
-    (end coverage).
-
-    Rationale: a qualifying rise that fully reversed inside a single
-    <=24h unobserved gap is the accepted residual risk (documented,
-    chosen); anything longer could hide an entire event.
-
-    This gate applies ONLY to the no-event claim
-    (``event_occurred="0"``); observed events are never gated —
-    positives are their own evidence.
-    """
-    if cap_hours <= 0:
-        return False
-    start_utc = ensure_utc(start)
-    end = start_utc + timedelta(hours=cap_hours)
-    max_gap = timedelta(hours=EVENT_EVIDENCE_MAX_GAP_HOURS)
-    stamps = sorted(ensure_utc(ts) for ts in timestamps if start_utc < ensure_utc(ts) <= end)
-    if not stamps:
-        return False
-    if stamps[0] > start_utc + max_gap:
-        return False
-    if stamps[-1] < end - max_gap:
-        return False
-    return all(
-        later - earlier <= max_gap for earlier, later in zip(stamps, stamps[1:], strict=False)
-    )
 
 
 def event_peak_confirmed(
@@ -1048,9 +999,14 @@ def _event_censoring_cause(
         return CENSORING_CAUSE_THIN_EVIDENCE
     if not forward_points:
         return CENSORING_CAUSE_CAP_NOT_REACHED
-    elapsed_hours = (generation_ts - start).total_seconds() / 3600.0
-    if elapsed_hours > 0 and not event_evidence_sufficient(
-        [ts for ts, _ in forward_points], start=start, cap_hours=elapsed_hours
+    # The density claim covers the OBSERVED span — decision point to
+    # the last forward print. Judging it to the generation hour would
+    # conflate a stream that simply ended (dense to its last print,
+    # then silence) with thin evidence: the tail test would fail on
+    # the silence after the stream stopped, which is the
+    # history-ended signal, not thinness.
+    if forward_points[-1][0] > start and not event_evidence_sufficient(
+        [ts for ts, _ in forward_points], start=start, end=forward_points[-1][0]
     ):
         return CENSORING_CAUSE_THIN_EVIDENCE
     if forward_points[-1][0] >= generation_ts:
@@ -1237,7 +1193,7 @@ def generate_event_labels(
             and event_evidence_sufficient(
                 [ts for ts, _ in forward_points],
                 start=t0_utc,
-                cap_hours=cap.total_seconds() / 3600.0,
+                end=t0_utc + cap,
             )
         ):
             for label_type, label_value in (

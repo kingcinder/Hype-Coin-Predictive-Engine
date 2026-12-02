@@ -27,13 +27,15 @@ has not elapsed at generation time (624h), so it is right-censored.
 
 Density / gap interaction (pinned, not hidden): completed EVENTS are
 not gated by ``forward_evidence_sufficient`` in
-``generate_event_labels`` — only completed NO-events are. Over the
-observed 624h horizon the density rule IS satisfied despite the 35h
-gap (299 forward stamps >= the 104 required, final quartile
-populated). Over the full 1008h cap the rule FAILS, but solely on
-the final-quartile clause: 299 stamps clear the >= 168 count, yet no
-snapshot exists at >= 756h because the data ends at 624h. That
-failure would block a no-event claim at day 0; it does not censor
+``generate_event_labels`` — only completed NO-events are. Under the
+S05 span+cadence rule (adopted at integration, superseding the
+count/final-quartile rule this fixture was written against), the
+35h week-2 gap IS a hole at the path's own ~2-3h cadence, so the
+observed 624h horizon no longer earns a negative claim despite its
+299 stamps; the pre-gap span, where coverage is complete at the
+demonstrated cadence, still does. Over the full 1008h cap the rule
+also fails (the data ends at 624h, far from the claimed end). Those
+failures would block a no-event claim at day 0; they do not censor
 the day-0 / day-10 events, whose confirmed peaks are the evidence.
 """
 
@@ -209,9 +211,7 @@ def test_fixture_shape_irregular_cadence_gap_and_count(session):
     # 300 snapshots over ~26 days — sparse next to an hourly grid,
     # dense next to the daily rows of the regular three-week case.
     assert len(stamps) == SNAPSHOT_COUNT == 300
-    intervals = [
-        (b - a).total_seconds() / 3600.0 for a, b in zip(stamps, stamps[1:], strict=False)
-    ]
+    intervals = [(b - a).total_seconds() / 3600.0 for a, b in zip(stamps, stamps[1:], strict=False)]
     # Irregular cadence: more than one distinct sampling interval,
     # all short (1-3h) outside the designed gap.
     regular = [iv for iv in intervals if iv < 30.0]
@@ -244,9 +244,9 @@ def test_day0_slow_event_completes(session):
     assert float(
         _label_value(session, asset.id, T0, LABEL_EVENT_POST_PEAK_DRAWDOWN)
     ) == pytest.approx(-0.55, abs=0.01)
-    assert float(
-        _label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_TROUGH)
-    ) == pytest.approx(600.0, abs=1.0)
+    assert float(_label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_TROUGH)) == pytest.approx(
+        600.0, abs=1.0
+    )
     # event_forward_max_drawdown_pct, pinned as the implementation
     # computes it: min(0.0, min(forward price) / entry - 1). NEITHER
     # candidate region breaches the day-0 entry of 1.00 — the mid dip
@@ -291,15 +291,11 @@ def test_mid_build_dip_does_not_confirm_a_peak(session):
     # the rise to 1.85: no peak in this prefix is confirmed, because
     # no fall from any running peak reaches the 50% confirmation
     # line (the dip only reaches 25% below the 1.50 plateau peak).
-    prefix = [
-        (T0 + timedelta(hours=ts), price) for ts, price in POINTS if ts <= 504.0
-    ]
+    prefix = [(T0 + timedelta(hours=ts), price) for ts, price in POINTS if ts <= 504.0]
     assert event_peak_confirmed(prefix, settings=settings) is None
     # The dip segment in isolation likewise confirms nothing.
     dip_segment = [
-        (T0 + timedelta(hours=ts), price)
-        for ts, price in POINTS
-        if 216.0 <= ts <= 324.0
+        (T0 + timedelta(hours=ts), price) for ts, price in POINTS if 216.0 <= ts <= 324.0
     ]
     assert event_peak_confirmed(dip_segment, settings=settings) is None
     # And the completed day-0 event's peak is the FINAL 3.10 peak at
@@ -307,9 +303,9 @@ def test_mid_build_dip_does_not_confirm_a_peak(session):
     # the event early.
     asset = _seed_slow(session)
     _generate(session)
-    assert float(
-        _label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK)
-    ) == pytest.approx(PEAK_HOURS)
+    assert float(_label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK)) == pytest.approx(
+        PEAK_HOURS
+    )
 
 
 def test_late_point_is_censored_cap_not_elapsed(session):
@@ -326,7 +322,7 @@ def test_late_point_is_censored_cap_not_elapsed(session):
     assert _label_value(session, asset.id, t_late, LABEL_EVENT_HOURS_TO_PEAK) is None
 
 
-def test_gap_does_not_break_density_over_observed_horizon(session):
+def test_gap_breaks_density_over_observed_horizon(session):
     asset = _seed_slow(session)
     stamps = sorted(
         session.scalars(
@@ -335,21 +331,27 @@ def test_gap_does_not_break_density_over_observed_horizon(session):
             .where(models.Pair.base_asset_id == asset.id)
         ).all()
     )
-    # Over the observed horizon the density rule holds DESPITE the
-    # 35h week-2 gap: 299 forward stamps >= ceil(624 / 6) = 104, and
-    # the final quartile (468-624h) is populated.
-    assert forward_evidence_sufficient(
-        stamps, start=T0, window=timedelta(hours=END_HOURS)
-    )
-    # Over the full 1008h cap the rule fails on the FINAL-QUARTILE
-    # clause alone: the stamp count (299) clears the >= 168 minimum,
-    # but no snapshot exists at >= 756h because the data ends at
-    # 624h. Pinned as the design-relevant interaction: this failure
-    # would block a completed NO-event at day 0, but completed
-    # events are not density-gated — the day-0 and day-10 points
-    # still complete in the tests above, gap and all.
-    forward_count = sum(1 for ts in stamps if T0 < ts <= T0 + timedelta(hours=CAP_HOURS))
-    assert forward_count >= 168
-    assert not forward_evidence_sufficient(
-        stamps, start=T0, window=timedelta(hours=CAP_HOURS)
-    )
+    # S05 span+cadence semantics (adopted at integration): the 35h
+    # week-2 gap is a hole at the path's own ~2-3h cadence (>3x the
+    # cadence on BOTH sides), so over the observed horizon the
+    # density rule FAILS despite the 299 forward stamps — the
+    # retired count/final-quartile rule passed this span; the flip
+    # is the redesign's point (a 35h unobserved stretch on a 2-3h
+    # cadence path can hide an entire sub-day event).
+    assert not forward_evidence_sufficient(stamps, start=T0, window=timedelta(hours=END_HOURS))
+    # Over the pre-gap span the same path earns the claim: cadence
+    # demonstrated, coverage complete to the span's end (the last
+    # stamp before the hole).
+    intervals = [
+        (later - earlier).total_seconds() / 3600.0
+        for earlier, later in zip(stamps, stamps[1:], strict=False)
+    ]
+    gap_start = stamps[intervals.index(max(intervals))]
+    assert forward_evidence_sufficient(stamps, start=T0, window=gap_start - T0)
+    # Over the full 1008h cap the rule also fails: the data ends at
+    # 624h, far from the claimed end. Pinned as the design-relevant
+    # interaction: these failures would block a completed NO-event
+    # at day 0, but completed events are not density-gated — the
+    # day-0 and day-10 points still complete in the tests above,
+    # gap and all.
+    assert not forward_evidence_sufficient(stamps, start=T0, window=timedelta(hours=CAP_HOURS))
