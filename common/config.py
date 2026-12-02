@@ -511,6 +511,14 @@ class Settings(BaseSettings):
     # forecast layer
     forecast_enabled: bool = True
     forecast_forward_hours: int = 24
+    # Event-based horizon (event redesign): the censoring cap for
+    # event forecasts and event episodes. An event resolves when its
+    # peak is confirmed (harvest drawdown criteria) or is censored at
+    # this cap — 6 weeks, spanning the 45-minute-to-5-week event
+    # range. Exit episodes (backtest.replay via trading.exit_policy)
+    # resolve over the event span up to this cap, NOT over the 24h
+    # forecast_forward_hours window.
+    forecast_event_cap_hours: int = 1008
     forecast_ignition_threshold: float = 0.20
     # Entry-gate precondition (spec §3/§10): a newest forecast older than
     # this is stale — entry_validated reads False with a named reason

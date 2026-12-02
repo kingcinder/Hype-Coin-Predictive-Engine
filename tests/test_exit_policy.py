@@ -510,8 +510,10 @@ def test_replay_exit_rows_grades_against_the_executable_peak(session):
     entry_price = 1.2 * 1.05
     # PEV is Task 7's executable peak at the 10% reference, recomputed
     # here through the public harvest API over the same aligned rows
-    # the label engines use (forward rows are h2..h24 for a T0 entry).
-    forward_points = [(T0 + timedelta(hours=h), prices[h]) for h in range(2, 25)]
+    # the label engines use (forward rows are h2..h23 for a T0 entry:
+    # the event episode ends at its trough print — the h23 minimum —
+    # not at a fixed 24h horizon).
+    forward_points = [(T0 + timedelta(hours=h), prices[h]) for h in range(2, 24)]
     depth_series = [(T0 + timedelta(hours=h), depths[h]) for h in range(49)]
     hpath = harvest_path(
         entry_price,
@@ -526,10 +528,11 @@ def test_replay_exit_rows_grades_against_the_executable_peak(session):
     assert row.pev_gain_pct <= row.clairvoyant_gain_pct
 
     # The policy arms into the decay and exits the residual the ladder
-    # rides to the window end: it must keep more of the episode.
+    # rides to the episode end: it must keep more of the episode.
     assert row.policy_gain_pct > row.ladder_gain_pct
-    # Horizon benchmark: everything sold at the h24 print (1.17),
-    # net of the same costs the entry paid.
+    # Horizon benchmark (event-based successor): everything sold at
+    # the episode's last print — the h23 trough (1.165) — net of the
+    # same costs the entry paid.
     fill = simulate_buy(
         size_sol=Decimal("1"),
         quote_price=Decimal("1.2"),
@@ -539,7 +542,7 @@ def test_replay_exit_rows_grades_against_the_executable_peak(session):
     )
     proceeds, _ = simulate_sell(
         qty=fill.qty,
-        quote_price=Decimal(str(prices[24])),
+        quote_price=Decimal(str(prices[23])),
         slip_pct=Decimal("5"),
         fee_pct=Decimal("1"),
         priority_sol=Decimal("0"),
