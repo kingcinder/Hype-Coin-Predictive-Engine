@@ -31,17 +31,37 @@ Keep-set -- a key is kept if ANY rule matches:
    (2) decision_ts per asset. The drift probe samples the single latest
    decision_ts, ``scoring.engine._changed_features`` needs the previous
    one, and the API reads latest-per-asset.
-6. **Mission horizon** -- ``decision_ts`` within
-   ``features_retention_mission_horizon_hours`` (168h) of ``as_of`` AND an
-   entry price AND >= 1 future snapshot inside the 24h forward window
-   (the same labelable test as Rule 3, but with NO labels-existence
-   condition and a far longer horizon). The mission label types in
-   ``MISSION_LABEL_TYPES`` do not all resolve inside the pending +
-   resolving windows: forward labels resolve inside 24h, but harvest
-   labels resolve only when an episode completes -- well past 72h.
-   Without this rule the first retention pass after the mission labels
-   land would prune the feature rows those labels will need, before the
-   labels exist.
+6. **Mission / event horizon** -- ``decision_ts`` within the effective
+   horizon of ``as_of`` AND an entry price AND >= 1 future snapshot
+   inside the **event cap** (``forecast_event_cap_hours``, 1008h). The
+   effective horizon is ``max(features_retention_mission_horizon_hours,
+   forecast_event_cap_hours)`` -- before the event redesign it was the
+   168h mission horizon with a 24h forward-price test, which pruned
+   feature rows for slow events (weeks-scale episodes) before their
+   labels could resolve: a 6x under-protection against the 1008h cap.
+   The mission label types in ``MISSION_LABEL_TYPES`` do not all resolve
+   inside the pending + resolving windows: forward labels resolve inside
+   24h, but harvest and event labels resolve only when an episode
+   completes or the cap censors the point -- well past 72h, potentially
+   at the cap itself. Without this rule a retention pass would prune
+   the feature rows those labels will need, before the labels exist.
+7. **Event-unresolved** -- ``decision_ts`` within
+   ``forecast_event_cap_hours`` of ``as_of`` AND an entry price AND no
+   ``event_complete="1"`` label row for the key. Event decision points
+   are the distinct ``(asset_id, decision_ts)`` feature keys themselves
+   (``forecast/labels.py`` ``generate_event_labels``); a point younger
+   than the cap whose event has not completed is still resolvable --
+   its forward path may not have printed yet, or may print only late
+   (e.g. a first forward price at +72h) -- so it is kept even when
+   Rule 6's forward-price test cannot see a snapshot yet. Once the cap
+   has elapsed this rule (and Rule 6) no longer applies, and pruning
+   for older rows is exactly the pre-event behavior.
+
+   This pass deletes ONLY ``features`` rows: it never touches
+   ``market_snapshots``, so the forward evidence the event label
+   generator scans (snapshots in ``(decision_ts, decision_ts + cap]``)
+   is preserved structurally; Rules 6/7 preserve the feature rows at
+   the decision points that evidence resolves.
 
 Everything else is pruned, in id-range batches of
 ``FEATURES_RETENTION_BATCH_SIZE`` rows, so a pass never holds a long write
@@ -182,6 +202,11 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
         )
     )
     forward_hours = int(settings.forecast_forward_hours)
+    # Event cap (censoring bound for event labels), read from settings --
+    # never hard-coded: Rules 6/7 protect event decision points until it
+    # elapses. The 24h ``forward_hours`` above still scopes the 24h-layer
+    # rules (Rule 3) only.
+    event_cap_hours = int(settings.forecast_event_cap_hours)
     pending = float(settings.features_retention_pending_hours)
     resolving = float(settings.features_retention_resolving_hours)
     latest_n = int(settings.features_retention_latest_per_asset)
@@ -250,22 +275,51 @@ def build_keep_keys(conn: Connection, *, settings: Settings, as_of: str) -> int:
             "AND datetime(r.scored_at) = datetime(f.decision_ts))"
         )
     )
-    # Rule 6 -- mission horizon: labelable keys (entry + >= 1 forward
-    # price, the Rule 3 tests) younger than the mission horizon are kept
-    # even with NO row in labels yet. Harvest labels resolve only when an
-    # episode completes, well past the resolving window; without this
-    # rule the pass would prune the feature rows the harvest labels will
-    # need before those labels exist. Unlike Rule 3 there is deliberately
-    # no labels-existence condition and no lower age bound.
+    # Rule 6 -- mission / event horizon: labelable keys (entry + >= 1
+    # forward price) younger than the effective horizon are kept even
+    # with NO row in labels yet. Harvest and event labels resolve only
+    # when an episode completes (or the cap censors the point), well
+    # past the resolving window; without this rule the pass would prune
+    # the feature rows those labels will need before they exist. Unlike
+    # Rule 3 there is deliberately no labels-existence condition and no
+    # lower age bound. Two event-redesign changes vs the original rule:
+    # the horizon is max(mission horizon, event cap) -- the 168h mission
+    # horizon alone under-protected the 1008h cap by 6x -- and the
+    # forward-price look-ahead is the event cap, not 24h, so a slow
+    # event whose only forward print so far is at +72h still counts as
+    # labelable. Rule 3 keeps the 24h look-ahead: it is the 24h layer's
+    # resolving band (24-72h old), and rows older than the cap are
+    # unaffected by either rule, so their pruning is unchanged.
     mission = float(settings.features_retention_mission_horizon_hours)
+    event_horizon = max(mission, float(event_cap_hours))
     conn.execute(
         text(
             f"INSERT OR IGNORE INTO {KEEP_TABLE} (asset_id, decision_ts) "
             "SELECT DISTINCT f.asset_id, f.decision_ts FROM features f "
             "WHERE datetime(f.decision_ts) >= datetime(:as_of, '-"
-            f"{mission:g} hours') "
+            f"{event_horizon:g} hours') "
             f"AND {_entry_exists_sql('f')} "
-            f"AND {_future_exists_sql('f', forward_hours=forward_hours)}"
+            f"AND {_future_exists_sql('f', forward_hours=event_cap_hours)}"
+        ),
+        params,
+    )
+    # Rule 7 -- event-unresolved: a feature key younger than the event
+    # cap, with an entry price, and no event_complete="1" label is an
+    # event decision point whose event may still resolve (the label
+    # generator scans its forward path out to the cap). Keep it even
+    # when no forward snapshot exists yet for Rule 6 to see. Keys with
+    # an event_complete label are already kept by Rule 1 (any label);
+    # keys older than the cap fall through to the pre-event pruning.
+    conn.execute(
+        text(
+            f"INSERT OR IGNORE INTO {KEEP_TABLE} (asset_id, decision_ts) "
+            "SELECT DISTINCT f.asset_id, f.decision_ts FROM features f "
+            "WHERE datetime(f.decision_ts) >= datetime(:as_of, '-"
+            f"{event_cap_hours:g} hours') "
+            f"AND {_entry_exists_sql('f')} "
+            "AND NOT EXISTS (SELECT 1 FROM labels l "
+            "WHERE l.asset_id = f.asset_id AND l.ts = f.decision_ts "
+            "AND l.label_type = 'event_complete' AND l.label_value = '1')"
         ),
         params,
     )

@@ -129,6 +129,30 @@ class EntryRow:
 
 
 @dataclass
+class EventRow:
+    """One v2 event-forecast decision point with its realized event labels.
+
+    Built from ``gbm-hist-v2-event`` forecasts joined to the ``event_*``
+    labels at the forecast's source-feature timestamp (the EventRow join
+    key convention, same as EntryRow). ``event_occurred`` is ``None``
+    when the point is not completed — a right-censored point is never
+    graded as a miss. ``censored`` marks points carrying only the
+    ``event_censored`` label.
+    """
+
+    asset_id: int
+    decision_ts: datetime
+    p_event: float | None
+    expected_hours_to_peak: float | None
+    expected_peak_gain_pct: float | None
+    event_occurred: int | None  # None when the point is not completed
+    hours_to_peak: float | None
+    peak_gain_pct: float | None
+    post_peak_drawdown_pct: float | None
+    censored: bool
+
+
+@dataclass
 class ExitRow:
     """One held episode with its realized exit outcomes, in gain terms.
 
@@ -553,6 +577,245 @@ def evaluate_entry(rows: list[EntryRow], *, regime: str, min_samples: int = 30) 
     )
     cells.append(
         _median_hours_to_peak_cell(rows, live_rows, regime=regime, min_samples=min_samples)
+    )
+    return cells
+
+
+def _event_stat_cell(
+    output: str,
+    metric: str,
+    regime: str,
+    *,
+    value_arr: np.ndarray,
+    baseline_arr: np.ndarray,
+    value_fn: Any,
+    baseline_fn: Any,
+    higher_is_better: bool,
+    min_samples: int,
+    note: str,
+) -> MetricCell:
+    """One event cell on the _median_hours_to_peak_cell construction:
+    statistic over the graded array vs the same-family statistic over the
+    baseline array, each with its own bootstrap CI, verdict via
+    validation.metrics.verdict."""
+    n = len(value_arr)
+    if n < min_samples or n == 0 or len(baseline_arr) == 0:
+        return _insufficient_cell(output, metric, regime, n, note="insufficient samples")
+    value = float(value_fn(value_arr))
+    baseline = float(baseline_fn(baseline_arr))
+    ci = _bootstrap_ci(value_arr, value_arr, lambda v, _d: float(value_fn(v)))
+    base_ci = _bootstrap_ci(baseline_arr, baseline_arr, lambda v, _d: float(baseline_fn(v)))
+    return MetricCell(
+        output=output,
+        metric=metric,
+        regime=regime,
+        n=n,
+        value=value,
+        ci_low=ci[0],
+        ci_high=ci[1],
+        baseline_value=baseline,
+        baseline_ci_low=base_ci[0],
+        baseline_ci_high=base_ci[1],
+        verdict=verdict(
+            value,
+            WilsonCI(*ci),
+            baseline,
+            WilsonCI(*base_ci),
+            higher_is_better=higher_is_better,
+            n=n,
+            min_samples=min_samples,
+        ),
+        note=note,
+    )
+
+
+def evaluate_event_outcomes(
+    rows: list[EventRow], *, regime: str, min_samples: int = 30
+) -> list[MetricCell]:
+    """Event-forecast cells (design doc 2026-12-02 §4) over v2 forecasts.
+
+    Only COMPLETED points are graded: a row is completed iff
+    ``event_occurred`` is not None. Right-censored points are excluded
+    from every denominator, never graded as misses. Graded rows are the
+    completed events (occurred == 1); each cell further requires its own
+    prediction to be present, and states its n honestly. Empty or
+    undersized populations emit structurally complete insufficient_data
+    cells — never a numeric value on a zero denominator.
+    """
+    output = "event_forecast"
+    cells: list[MetricCell] = []
+
+    completed = [r for r in rows if r.event_occurred is not None and not r.censored]
+    events = [r for r in completed if r.event_occurred == 1]
+
+    # p_event probability block over completed rows (occurred 0/1 as the
+    # binary label) — the same four-metric block evaluate_entry runs for
+    # p_ignition_24h, here at k=10 under the event output name.
+    prob_values: list[float] = []
+    prob_labels: list[float] = []
+    for r in completed:
+        p_event = r.p_event
+        occurred = r.event_occurred
+        if p_event is None or occurred is None:
+            continue
+        prob_values.append(p_event)
+        prob_labels.append(float(occurred))
+    probs = np.array(prob_values, dtype=float)
+    event_labels = np.array(prob_labels, dtype=float)
+    cells.extend(
+        evaluate_probabilities(
+            probs,
+            event_labels,
+            k=10,
+            output=output,
+            regime=regime,
+            min_samples=min_samples,
+        )
+    )
+
+    # Time-to-peak: median |predicted - actual| hours over graded events.
+    # The baseline is the median absolute deviation from the median
+    # (median |median_hours - hours|) — NOT the naive predict-the-median
+    # error: the baseline is the spread of realized times around their
+    # own median, the error scale a no-skill timing claim must beat.
+    time_err_values: list[float] = []
+    time_actual_values: list[float] = []
+    timing_pred_values: list[float] = []
+    timing_actual_values: list[float] = []
+    for r in events:
+        pred_hours = r.expected_hours_to_peak
+        actual_hours = r.hours_to_peak
+        if pred_hours is None or actual_hours is None:
+            continue
+        time_err_values.append(abs(pred_hours - actual_hours))
+        time_actual_values.append(actual_hours)
+        if pred_hours > 0 and actual_hours > 0:
+            timing_pred_values.append(pred_hours)
+            timing_actual_values.append(actual_hours)
+    time_errs = np.array(time_err_values, dtype=float)
+    time_actual = np.array(time_actual_values, dtype=float)
+    cells.append(
+        _event_stat_cell(
+            output,
+            "time_to_peak_mae_hours",
+            regime,
+            value_arr=time_errs,
+            baseline_arr=time_actual,
+            value_fn=np.median,
+            baseline_fn=lambda a: float(np.median(np.abs(np.median(a) - a))),
+            higher_is_better=False,
+            min_samples=min_samples,
+            note=(
+                "median |expected - actual| hours to peak over graded events; "
+                "baseline is the median absolute deviation of realized hours "
+                "from their median (not the naive predict-the-median error)"
+            ),
+        )
+    )
+
+    # Peak gain: mean |predicted - actual| over graded events with gain
+    # predictions; baseline is the mean deviation from the median gain.
+    gain_err_values: list[float] = []
+    gain_actual_values: list[float] = []
+    for r in events:
+        pred_gain = r.expected_peak_gain_pct
+        actual_gain = r.peak_gain_pct
+        if pred_gain is None or actual_gain is None:
+            continue
+        gain_err_values.append(abs(pred_gain - actual_gain))
+        gain_actual_values.append(actual_gain)
+    gain_errs = np.array(gain_err_values, dtype=float)
+    gain_actual = np.array(gain_actual_values, dtype=float)
+    cells.append(
+        _event_stat_cell(
+            output,
+            "peak_gain_mae",
+            regime,
+            value_arr=gain_errs,
+            baseline_arr=gain_actual,
+            value_fn=np.mean,
+            baseline_fn=lambda a: float(np.mean(np.abs(np.median(a) - a))),
+            higher_is_better=False,
+            min_samples=min_samples,
+            note=(
+                "mean |expected - actual| peak gain over graded events; "
+                "baseline is the mean absolute deviation of realized gains "
+                "from their median"
+            ),
+        )
+    )
+
+    # Peak timing hit rate: share of graded events predicted within a
+    # x/div 1.5 factor of the realized time. The naive predictor places
+    # every event at the graded rows' median realized hours.
+    if timing_actual_values:
+        log_tol = math.log(1.5)
+        timing_hits = np.array(
+            [
+                1.0 if abs(math.log(pred / actual)) <= log_tol else 0.0
+                for pred, actual in zip(timing_pred_values, timing_actual_values, strict=True)
+            ],
+            dtype=float,
+        )
+        median_hours = float(np.median(timing_actual_values))
+        naive_hits = np.array(
+            [
+                1.0 if abs(math.log(median_hours / actual)) <= log_tol else 0.0
+                for actual in timing_actual_values
+            ],
+            dtype=float,
+        )
+    else:
+        timing_hits = np.array([], dtype=float)
+        naive_hits = np.array([], dtype=float)
+    cells.append(
+        _event_stat_cell(
+            output,
+            "peak_timing_hit_rate",
+            regime,
+            value_arr=timing_hits,
+            baseline_arr=naive_hits,
+            value_fn=np.mean,
+            baseline_fn=np.mean,
+            higher_is_better=True,
+            min_samples=min_samples,
+            note=(
+                "share of graded events with |ln(pred/actual)| <= ln(1.5); "
+                "baseline is the same share for the naive predictor (every "
+                "event at the graded rows' median realized hours_to_peak)"
+            ),
+        )
+    )
+
+    # Post-peak drawdown (descriptive): the avoidable give-back pool the
+    # exit side plays for. Value over graded events the forecast actually
+    # scored (p_event present); baseline over ALL completed events in
+    # rows, regardless of prediction presence. Descriptive only — a pool
+    # size, not a skill claim.
+    dd_rows = [r for r in events if r.p_event is not None and r.post_peak_drawdown_pct is not None]
+    dd_values = np.array([r.post_peak_drawdown_pct for r in dd_rows], dtype=float)
+    dd_baseline = np.array(
+        [r.post_peak_drawdown_pct for r in events if r.post_peak_drawdown_pct is not None],
+        dtype=float,
+    )
+    cells.append(
+        _event_stat_cell(
+            output,
+            "post_peak_drawdown_mean",
+            regime,
+            value_arr=dd_values,
+            baseline_arr=dd_baseline,
+            value_fn=np.mean,
+            baseline_fn=np.mean,
+            higher_is_better=True,
+            min_samples=min_samples,
+            note=(
+                "mean realized post-peak drawdown over graded events "
+                "(descriptive: the give-back pool the exit side plays for, "
+                "not a skill claim); baseline is the same mean over all "
+                "completed events regardless of prediction presence"
+            ),
+        )
     )
     return cells
 
@@ -1301,6 +1564,127 @@ def load_entry_rows(session: Session) -> list[EntryRow]:
     return rows
 
 
+EVENT_LABEL_TYPES = (
+    "event_occurred",
+    "event_hours_to_peak",
+    "event_peak_gain_pct",
+    "event_post_peak_drawdown_pct",
+    "event_complete",
+    "event_censored",
+)
+
+
+def _event_model_version() -> str:
+    return str(getattr(get_settings(), "forecast_event_model_version", "gbm-hist-v2-event"))
+
+
+def _load_event_labels(session: Session) -> dict[tuple[int, datetime], dict[str, str]]:
+    """Event labels grouped by (asset_id, ts): label_type -> raw value."""
+    grouped: dict[tuple[int, datetime], dict[str, str]] = {}
+    for label in session.scalars(
+        select(models.Label).where(models.Label.label_type.in_(EVENT_LABEL_TYPES))
+    ).all():
+        label_ts = _as_utc(label.ts)
+        if label_ts is None:
+            continue
+        grouped.setdefault((label.asset_id, label_ts), {})[label.label_type] = label.label_value
+    return grouped
+
+
+def _float_or_none(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def load_event_label_census(session: Session) -> dict[str, int]:
+    """Census of event label points, forecast or not.
+
+    ``completed_events`` / ``completed_no_events`` count points with
+    ``event_complete == "1"`` split by ``event_occurred``; ``censored``
+    counts points carrying ``event_censored == "1"`` that are not
+    completed. A point in none of these states (labels not yet written)
+    is not counted anywhere.
+    """
+    completed_events = 0
+    completed_no_events = 0
+    censored = 0
+    for labels in _load_event_labels(session).values():
+        completed = labels.get("event_complete") == "1"
+        if completed and labels.get("event_occurred") == "1":
+            completed_events += 1
+        elif completed and labels.get("event_occurred") == "0":
+            completed_no_events += 1
+        elif labels.get("event_censored") == "1":
+            censored += 1
+    return {
+        "completed_events": completed_events,
+        "completed_no_events": completed_no_events,
+        "censored": censored,
+    }
+
+
+def load_event_rows(session: Session) -> list[EventRow]:
+    """Event-mission rows: v2 forecasts joined to their event labels.
+
+    Only decision points that HAVE a ``gbm-hist-v2-event`` forecast
+    produce rows. The join key is the forecast's source-feature
+    timestamp (``details["source_features_ts"]``, falling back to the
+    forecast's decision_ts) — the same convention as load_forecasts /
+    load_entry_rows, since labels are keyed by their own ts. A row is
+    completed iff ``event_complete == "1"`` at that (asset, ts) (then
+    ``event_occurred`` is 0/1); censored iff ``event_censored == "1"``
+    and not completed.
+    """
+    labels_by_point = _load_event_labels(session)
+    forecasts = session.scalars(
+        select(models.Forecast).where(models.Forecast.model_version == _event_model_version())
+    ).all()
+    rows: list[EventRow] = []
+    for f in forecasts:
+        details = f.details or {}
+        key_ts = _ts_key(details.get("source_features_ts"))
+        if key_ts is None:
+            key_ts = _as_utc(f.decision_ts)
+        if key_ts is None:
+            continue
+        labels = labels_by_point.get((f.asset_id, key_ts), {})
+        completed = labels.get("event_complete") == "1"
+        censored = labels.get("event_censored") == "1" and not completed
+        occurred: int | None = None
+        if completed:
+            occurred_value = _float_or_none(labels.get("event_occurred"))
+            if occurred_value is not None:
+                occurred = int(occurred_value)
+        # p_event / expected gain live on the forecast columns once the
+        # v2 migration lands; the details JSON carries both from day one,
+        # so read the column when present and fall back to details.
+        p_event = _float_or_none(getattr(f, "p_event", None))
+        if p_event is None:
+            p_event = _float_or_none(details.get("p_event"))
+        expected_gain = _float_or_none(getattr(f, "expected_peak_gain_pct", None))
+        if expected_gain is None:
+            expected_gain = _float_or_none(details.get("expected_peak_gain_pct"))
+        rows.append(
+            EventRow(
+                asset_id=f.asset_id,
+                decision_ts=key_ts,
+                p_event=p_event,
+                expected_hours_to_peak=_float_or_none(f.expected_hours_to_peak),
+                expected_peak_gain_pct=expected_gain,
+                event_occurred=occurred,
+                hours_to_peak=_float_or_none(labels.get("event_hours_to_peak")),
+                peak_gain_pct=_float_or_none(labels.get("event_peak_gain_pct")),
+                post_peak_drawdown_pct=_float_or_none(labels.get("event_post_peak_drawdown_pct")),
+                censored=censored,
+            )
+        )
+    return rows
+
+
 def load_exit_rows(session: Session, *, settings: Settings | None = None) -> list[ExitRow]:
     """Exit-mission rows: the Task 9 exit policy replayed over held
     episodes (policy / ladder / horizon gains against Task 7's
@@ -2036,6 +2420,33 @@ def run_harness(
             if ts is None or ts > cutoff:
                 eval_exit_rows.append(exit_row)
     report.cells.extend(evaluate_exit(eval_exit_rows, regime=regime, min_samples=min_samples))
+
+    # Event-forecast cells (design doc 2026-12-02 §4): v2 event forecasts
+    # graded against event labels, report-only (no status.py gate reads
+    # them). Placed AFTER the exit block and OUTSIDE the stale-forecast
+    # branch above: event evaluation must not be skipped because v1
+    # forecasts are stale. Event rows are split with the SAME cutoff as
+    # the entry/exit rows — evaluation reads the eval tail only. The
+    # census counts label points whether or not a forecast exists.
+    event_rows = load_event_rows(session)
+    event_census = load_event_label_census(session)
+    eval_event_rows: list[EventRow] = []
+    if cutoff is None:
+        eval_event_rows = list(event_rows)
+    else:
+        for event_row in event_rows:
+            ts = _as_utc(event_row.decision_ts)
+            if ts is None or ts > cutoff:
+                eval_event_rows.append(event_row)
+    report.cells.extend(
+        evaluate_event_outcomes(eval_event_rows, regime=regime, min_samples=min_samples)
+    )
+    report.notes.append(
+        f"event_forecast: {event_census['completed_events']} completed events, "
+        f"{event_census['completed_no_events']} completed no-events, "
+        f"{event_census['censored']} censored (right-censored points are "
+        "excluded from grading, never graded as misses)"
+    )
 
     # Ensemble weight-tracking meta-metric (harness-computed accuracy series).
     tracking = ensemble_weight_tracking(ensemble_history, scorer_accuracy_history)

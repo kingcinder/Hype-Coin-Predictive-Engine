@@ -34,6 +34,51 @@ def inverse_score(value: float, *, max_bad: float) -> float:
     return clamp(100.0 * (1.0 - value / max_bad))
 
 
+# Event-based research priority (design doc 2026-12-02 §3): the lead-time
+# term maps the full event timescale [0.75h, cap] onto [100, 0].
+_EVENT_LEAD_MIN_HOURS = 0.75
+
+
+def research_priority_event(
+    p_event: float | None,
+    expected_peak_gain_pct: float | None,
+    expected_hours_to_peak: float | None,
+) -> float:
+    """Event-form research priority, same 0.45/0.30/0.25 weights as v1.
+
+    score = 0.45 * clamp(p_event * 100)
+          + 0.30 * clamp(expected_peak_gain_pct * 100)
+          + 0.25 * lead_score
+
+    The lead-time term is a **log-scale** map over the event timescale:
+    ``lead_score = 100 * (ln(cap) - ln(h)) / (ln(cap) - ln(0.75))`` with
+    ``h`` clamped to [0.75, cap] (cap = ``forecast_event_cap_hours``,
+    1008h). A 45-minute ignition (h = 0.75) scores 100 urgency; a 6-week
+    build (h = cap) scores 0 urgency but is still ranked by the p_event
+    and gain terms — it is not zeroed. The gain term uses the real
+    predicted peak gain, the magnitude the v1 formula only proxied with
+    the ignition probability.
+
+    None handling: a missing ``p_event`` scores 0.0 outright (no event
+    probability, no priority); a missing gain contributes a 0 gain term;
+    missing hours read as the cap, i.e. a 0 lead score.
+    """
+    if p_event is None:
+        return 0.0
+    cap = float(getattr(get_settings(), "forecast_event_cap_hours", 1008) or 1008)
+    if expected_hours_to_peak is None:
+        h = cap
+    else:
+        h = clamp(float(expected_hours_to_peak), _EVENT_LEAD_MIN_HOURS, cap)
+    lead_score = (
+        100.0 * (math.log(cap) - math.log(h)) / (math.log(cap) - math.log(_EVENT_LEAD_MIN_HOURS))
+    )
+    gain_term = (
+        0.0 if expected_peak_gain_pct is None else clamp(float(expected_peak_gain_pct) * 100.0)
+    )
+    return clamp(0.45 * clamp(float(p_event) * 100.0) + 0.30 * gain_term + 0.25 * lead_score)
+
+
 # Band → survival confidence now comes from scoring/band_calibration.py, which
 # derives it from persisted, evaluated RiskOutcome rows and only publishes it as
 # *validated* when every band has enough samples and survival is monotone. The
@@ -323,12 +368,25 @@ def compute_scores(
     expected_hours_to_peak = float(
         features.get("expected_hours_to_peak", float(_settings.forecast_forward_hours))
     )
-    entry_score = clamp(
-        0.45 * clamp(p_ignition * 100.0)
-        + 0.30 * clamp(expected_gain_pct * 100.0)
-        + 0.25 * clamp(100.0 - expected_hours_to_peak * (100.0 / _settings.forecast_forward_hours))
-    )
-    research_priority = entry_score  # no band zeroing, no collapse subtraction
+    # Event-form delegation (design doc 2026-12-02 §3): when the feature
+    # dict carries BOTH event keys with values, the priority is the event
+    # form — real predicted peak gain and the log-scale lead map over the
+    # event cap instead of the 24h window. Without event keys the v1
+    # expression below is unchanged, byte for byte.
+    if features.get("p_event") is not None and features.get("expected_peak_gain_pct") is not None:
+        research_priority = research_priority_event(
+            float(features["p_event"]),
+            float(features["expected_peak_gain_pct"]),
+            features.get("expected_hours_to_peak"),
+        )
+    else:
+        entry_score = clamp(
+            0.45 * clamp(p_ignition * 100.0)
+            + 0.30 * clamp(expected_gain_pct * 100.0)
+            + 0.25
+            * clamp(100.0 - expected_hours_to_peak * (100.0 / _settings.forecast_forward_hours))
+        )
+        research_priority = entry_score  # no band zeroing, no collapse subtraction
 
     drivers = {
         "momentum": momentum,

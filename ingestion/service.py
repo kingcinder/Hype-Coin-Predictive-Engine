@@ -346,6 +346,15 @@ class IngestionService:
             # guarantee the snapshotted cadence those windows are graded on.
             result["decision_snapshots"] = self._snapshot_decision_assets(session)
             self._commit_stage(session, stop)
+            # ── Sub-hourly fast lane: failure-isolated additive pass ─────
+            try:
+                from ingestion.fast_lane import run_fast_lane_pass
+
+                result["fast_lane"] = run_fast_lane_pass(session)
+            except Exception as fl_exc:  # noqa: BLE001
+                log.debug("fast_lane_failed", error=str(fl_exc))
+                result["fast_lane"] = {"error": str(fl_exc)}
+            self._commit_stage(session, stop)
             # ── Risk calibration: learn from historical outcomes ─────────
             try:
                 from risk_engine.calibrator import run_calibration
