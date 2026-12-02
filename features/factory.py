@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from common.config import get_settings
 from common.enums import IgnitionEventType, LifecyclePhase
+from common.forecast_denomination import DENOMINATION_24H, DENOMINATION_EVENT, view_forecast
 from common.logging import get_logger
 from common.time import ensure_utc, utc_now
 from features.definitions import FEATURE_NAMES
@@ -604,7 +605,15 @@ class FeatureFactory:
             session, asset, decision_ts, source_names=source_names
         )
         rpc_pool_health = self._rpc_pool_health(session, asset, decision_ts)
-        collapse_probability = self._forecast_probability(session, asset.id, decision_ts)
+        collapse_probability, collapse_denomination = self._forecast_probability(
+            session, asset.id, decision_ts
+        )
+        collapse_probability_24h = (
+            collapse_probability if collapse_denomination == DENOMINATION_24H else None
+        )
+        collapse_probability_event = (
+            collapse_probability if collapse_denomination == DENOMINATION_EVENT else None
+        )
         website_presence = self._url_evidenced_before(session, asset.website_url, decision_ts)
         github_presence = self._url_evidenced_before(session, asset.github_url, decision_ts)
 
@@ -740,9 +749,15 @@ class FeatureFactory:
             _feature("rpc_pool_health", rpc_pool_health, 1, 1.0),
             _feature(
                 "collapse_probability_24h",
-                collapse_probability,
-                1 if collapse_probability is not None else 0,
-                1.0 if collapse_probability is not None else 0.0,
+                collapse_probability_24h,
+                1 if collapse_probability_24h is not None else 0,
+                1.0 if collapse_probability_24h is not None else 0.0,
+            ),
+            _feature(
+                "collapse_probability_event",
+                collapse_probability_event,
+                1 if collapse_probability_event is not None else 0,
+                1.0 if collapse_probability_event is not None else 0.0,
             ),
             _feature(
                 "lifecycle_phase",
@@ -1618,7 +1633,16 @@ class FeatureFactory:
 
     def _forecast_probability(
         self, session: Session, asset_id: int, decision_ts: datetime
-    ) -> float | None:
+    ) -> tuple[float | None, str | None]:
+        """Latest forecast's collapse probability, with its denomination.
+
+        Returns ``(value, denomination)`` where denomination is
+        ``"event"`` for event-based (v2) rows and ``"24h"`` for legacy
+        v1 rows — the value must only ever be published under the
+        feature name matching its denomination, so a v2 probability is
+        never fed back into the model as if it were a 24h probability.
+        ``(None, None)`` when no usable forecast exists.
+        """
         row = session.scalar(
             select(models.Forecast)
             .where(
@@ -1629,14 +1653,17 @@ class FeatureFactory:
             .limit(1)
         )
         if not row:
-            return None
+            return None, None
         # Ticket 1 (M2): forecasts are written only inside training runs,
         # so an unbounded read carries a frozen probability forward
         # indefinitely. Past the configured bound the forecast is unknown.
         forecast_max_age = timedelta(seconds=get_settings().feature_forecast_max_age_seconds)
         if ensure_utc(decision_ts) - ensure_utc(row.decision_ts) > forecast_max_age:
-            return None
-        return float(row.p_collapse_24h)
+            return None, None
+        view = view_forecast(row)
+        if view is None or view.p_collapse is None:
+            return None, None
+        return float(view.p_collapse), view.denomination
 
     def _recidivism_feature(
         self, session: Session, asset_id: int, decision_ts: datetime

@@ -166,6 +166,49 @@ def _fmt_bytes(n: float) -> str:
     return f"{n:.1f} TiB"
 
 
+def _forecast_denominations(data: list[dict[str, Any]]) -> set[str]:
+    """Denominations present in a /forecasts payload (S19).
+
+    Rows written before the event-based redesign carry no denomination
+    (or ``"24h"``): their probabilities and expected hours are 24h-window
+    quantities. Event rows are denominated over the event span.
+    """
+    return {str(row.get("denomination") or "24h") for row in data}
+
+
+def _forecasts_caption(data: list[dict[str, Any]]) -> str:
+    """Caption for the forecasts table, honest about denomination (S19)."""
+    denominations = _forecast_denominations(data)
+    if denominations == {"event"}:
+        return (
+            "Experimental event-horizon phase-transition estimates: probabilities are "
+            "denominated over each asset's event span (up to the 1008h cap), not a "
+            "fixed 24h window. They are unvalidated and have not demonstrated "
+            "out-of-sample edge; see the Validation view and field report."
+        )
+    if "event" in denominations:
+        return (
+            "Experimental phase-transition estimates with mixed denominations: rows "
+            "marked 'event' are denominated over the event span (up to the 1008h "
+            "cap); rows marked '24h' are legacy 24h-window estimates. They are "
+            "unvalidated and have not demonstrated out-of-sample edge; see the "
+            "Validation view and field report."
+        )
+    return (
+        "Experimental 24h phase-transition estimates. They are unvalidated and have not "
+        "demonstrated out-of-sample edge; see the Validation view and field report."
+    )
+
+
+def _forecast_option_label(row: dict[str, Any]) -> str:
+    """Selectbox label for one forecast row, with its denomination (S19)."""
+    basis = "event" if row.get("denomination") == "event" else "24h"
+    return (
+        f"{row.get('symbol')} | {row.get('chain')} | "
+        f"collapse={float(row.get('p_collapse_24h') or 0.0):.1%} ({basis}) | id={row.get('id')}"
+    )
+
+
 def render_score_drift_badge() -> None:
     """Compact red-vs-ok badge for the score-drift alarm, for any view.
 
@@ -1269,32 +1312,28 @@ def forecast_view() -> None:
         )
         return
     df = pd.DataFrame(data)
-    st.caption(
-        "Experimental 24h phase-transition estimates. They are unvalidated and have not "
-        "demonstrated out-of-sample edge; see the Validation view and field report."
-    )
+    st.caption(_forecasts_caption(data))
+    forecast_columns = ["symbol", "chain"]
+    if "p_event" in df.columns:
+        forecast_columns.append("p_event")
+    forecast_columns += [
+        "p_ignition_24h",
+        "p_collapse_24h",
+        "expected_hours_to_peak",
+        "expected_hours_to_collapse",
+        "calibration_bucket",
+        "calibrated",
+    ]
+    if "denomination" in df.columns:
+        forecast_columns.append("denomination")
+    forecast_columns.append("decision_ts")
     st.dataframe(
-        df[
-            [
-                "symbol",
-                "chain",
-                "p_ignition_24h",
-                "p_collapse_24h",
-                "expected_hours_to_peak",
-                "expected_hours_to_collapse",
-                "calibration_bucket",
-                "calibrated",
-                "decision_ts",
-            ]
-        ],
+        df[forecast_columns],
         width="stretch",
         hide_index=True,
     )
 
-    options = {
-        f"{row.symbol} | {row.chain} | collapse={row.p_collapse_24h:.1%} | id={row.id}": int(row.id)
-        for row in df.itertuples(index=False)
-    }
+    options = {_forecast_option_label(row): int(row["id"]) for row in data}
     selected_label = st.selectbox("Prediction explanation", list(options.keys()))
     selected = next((row for row in data if row["id"] == options[selected_label]), None)
     details = (selected or {}).get("details") or {}
@@ -2637,19 +2676,28 @@ def command_center() -> None:
 
     f_left, f_right = st.columns(2)
     with f_left:
-        st.markdown("**Forecasts · by P(collapse 24h)**")
+        forecast_denominations = _forecast_denominations(forecasts)
+        if forecast_denominations == {"event"}:
+            st.markdown("**Forecasts · by P(collapse · event horizon)**")
+        elif "event" in forecast_denominations:
+            st.markdown("**Forecasts · by P(collapse · mixed 24h/event)**")
+        else:
+            st.markdown("**Forecasts · by P(collapse 24h)**")
         if not forecasts:
             st.info("No forecasts yet — needs labeled history to train.")
         else:
-            fdf = pd.DataFrame(forecasts)[
-                [
-                    "symbol",
-                    "chain",
-                    "p_ignition_24h",
-                    "p_collapse_24h",
-                    "expected_hours_to_collapse",
-                ]
-            ].head(6)
+            raw_fdf = pd.DataFrame(forecasts)
+            forecast_mini_columns = ["symbol", "chain"]
+            if "p_event" in raw_fdf.columns:
+                forecast_mini_columns.append("p_event")
+            forecast_mini_columns += [
+                "p_ignition_24h",
+                "p_collapse_24h",
+                "expected_hours_to_collapse",
+            ]
+            if "denomination" in raw_fdf.columns:
+                forecast_mini_columns.append("denomination")
+            fdf = raw_fdf[forecast_mini_columns].head(6)
             fdf = fdf.round(3)
             st.dataframe(fdf, width="stretch", hide_index=True, height=220)
     with f_right:

@@ -58,6 +58,7 @@ def _full_features() -> dict[str, float]:
         "hf_download_velocity": 10.0,
         "rpc_pool_health": 1.0,
         "collapse_probability_24h": 0.02,
+        "collapse_probability_event": 0.02,
         "lifecycle_phase": 1.0,
         "solana_mint_authority_active": 0.0,
         "solana_freeze_authority_active": 0.0,
@@ -116,7 +117,12 @@ def test_feature_without_tracker_preserves_legacy_behavior() -> None:
 
 def test_assess_risk_reports_defaulted_features() -> None:
     features = _full_features()
-    for name in ("liquidity_depth", "holder_count", "collapse_probability_24h"):
+    for name in (
+        "liquidity_depth",
+        "holder_count",
+        "collapse_probability_24h",
+        "collapse_probability_event",
+    ):
         del features[name]
     assessment = assess_risk(features)
     assert set(assessment.missing_features) == {
@@ -165,11 +171,13 @@ def test_assess_risk_tracking_does_not_change_band_or_score() -> None:
 
 
 def test_masked_forecast_feature_is_reported_missing() -> None:
-    # mask_unreliable_forecast pops collapse_probability_24h when the
-    # calibration health is red; assess_risk must surface that gap instead
-    # of silently scoring a 0% collapse probability.
+    # mask_unreliable_forecast pops the collapse feature (both the 24h
+    # and event denominations' keys) when the calibration health is red;
+    # assess_risk must surface that gap instead of silently scoring a 0%
+    # collapse probability.
     features = _full_features()
     features.pop("collapse_probability_24h")
+    features.pop("collapse_probability_event")
     assessment = assess_risk(features)
     assert "collapse_probability_24h" in assessment.missing_features
 
@@ -196,8 +204,13 @@ def test_missing_features_union_is_accurate() -> None:
 def test_confidence_decreases_with_missing_feature_count() -> None:
     features = _full_features()
     names = sorted(FEATURE_NAMES)
-    few_missing = names[:4]  # ~11%
-    many_missing = names[:18]  # ~51%
+    few_missing = names[:4]  # ~8%
+    # The "many" sweep is anchored on liquidity_depth by name, not by
+    # count: stripping it is what drives the worse band (missing
+    # liquidity defaults to a shallow book). A fixed count drifts
+    # whenever the registry grows — S19's collapse_probability_event
+    # insertion shifted liquidity_depth from position 18 to 19.
+    many_missing = [name for name in names if name <= "liquidity_depth"]  # ~37%
     high = compute_scores(features, few_missing)
     low = compute_scores(features, many_missing)
     assert low.confidence < high.confidence
@@ -221,5 +234,6 @@ def test_uncertainty_rises_with_missing_features() -> None:
     features = _full_features()
     names = sorted(FEATURE_NAMES)
     high = compute_scores(features, names[:4])
-    low = compute_scores(features, names[:18])
+    # Same liquidity_depth-anchored sweep as the confidence test above.
+    low = compute_scores(features, [name for name in names if name <= "liquidity_depth"])
     assert low.uncertainty > high.uncertainty

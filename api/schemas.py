@@ -385,11 +385,18 @@ class ForecastRow(BaseModel):
     decision_ts: datetime
     p_ignition_24h: float
     p_collapse_24h: float
+    # Event-based rows (S19): ``p_event`` is the probability that the
+    # qualifying event occurs at all inside the censoring cap; it is
+    # None on legacy 24h rows. ``denomination`` states how every
+    # probability and expected-hours field on the row must be read:
+    # "event" = event span (<=1008h cap), "24h" = legacy 24h window.
+    p_event: float | None = None
     expected_hours_to_peak: float | None
     expected_hours_to_collapse: float | None
     calibration_bucket: str | None
     calibrated: bool
     model_version: str
+    denomination: str = "24h"
     details: dict[str, Any]
 
 
