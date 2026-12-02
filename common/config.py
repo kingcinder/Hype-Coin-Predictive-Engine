@@ -644,7 +644,10 @@ class Settings(BaseSettings):
     backtest_autopilot_interval_hours: float = 24.0
     backtest_lookback_days: int = 30
     backtest_autopilot_top_k: int = 10
-    backtest_autopilot_forward_hours: int = 24
+    # Event-based grading cap for the scheduled backtest (was a 24h
+    # forward window): decisions are graded by the event that followed
+    # them over up to six weeks, with unresolved cases censored.
+    backtest_autopilot_event_cap_hours: int = 1008
     backtest_autopilot_feature_source: str = "sql"
     backtest_drift_precision_margin: float = 0.15  # precision@10 drop vs previous run
     backtest_drift_return_floor: float = -10.0  # median forward return below this = drift
