@@ -342,21 +342,25 @@ class Settings(BaseSettings):
     features_retention_enabled: bool = True
     features_retention_cadence_hours: float = 24.0
     # Pending window: points younger than this still have an unresolved
-    # 24h forward label window (forecast_forward_hours); keep them if an
-    # entry price exists so the daily retrain's label seeder can label them.
-    features_retention_pending_hours: float = 24.0
+    # event label. Under event-based labels there is no fixed forward
+    # window: a point stays unresolved until its event completes (peak
+    # confirmed) or it is censored at the 1008h event cap, so the pending
+    # window spans the full cap. Keep them if an entry price exists so
+    # the daily retrain's label seeder can label them.
+    features_retention_pending_hours: float = 1008.0
     # Resolving window: points older than the pending window but younger
-    # than this, with an entry price AND future prices already in the 24h
-    # forward window, are awaiting the daily retrain's label seeder; 72h
-    # gives two missed-retrain days of slack beyond the 24h window.
-    features_retention_resolving_hours: float = 72.0
+    # than this, with an entry price AND future prices already in the
+    # forward path, are awaiting the daily retrain's label seeder; 1056h
+    # gives two missed-retrain days of slack (48h) beyond the 1008h cap.
+    features_retention_resolving_hours: float = 1056.0
     # Mission horizon: labelable keys (entry price AND forward prices in
-    # the 24h window) younger than this are kept even with no label row
-    # yet. Harvest labels resolve only when an episode completes -- well
-    # past the resolving window -- so pruning these keys first would
-    # destroy the harvest training pool before its labels exist. See
-    # Rule 6 in ops/features_retention.py.
-    features_retention_mission_horizon_hours: float = 168.0
+    # the forward path) younger than this are kept even with no label row
+    # yet. Harvest labels resolve only when an episode completes -- an
+    # event can run up to the 1008h censoring cap -- so the horizon IS
+    # the cap: pruning these keys first would destroy the harvest
+    # training pool before its labels exist. See Rule 6 in
+    # ops/features_retention.py.
+    features_retention_mission_horizon_hours: float = 1008.0
     # Live paths need the latest N decision_ts per asset (drift probe
     # samples the latest; scoring._changed_features needs the previous).
     features_retention_latest_per_asset: int = 2
@@ -422,7 +426,6 @@ class Settings(BaseSettings):
     # data lake manager: signal scoring, label densification, webhook dispatch
     data_lake_enabled: bool = True
     data_lake_signal_batch_size: int = 500
-    data_lake_dense_label_forward_hours: int = 24
     webhook_enabled: bool = True
     webhook_default_cooldown_seconds: int = 300
     webhook_http_timeout_seconds: float = 10.0
@@ -647,7 +650,10 @@ class Settings(BaseSettings):
     backtest_autopilot_interval_hours: float = 24.0
     backtest_lookback_days: int = 30
     backtest_autopilot_top_k: int = 10
-    backtest_autopilot_forward_hours: int = 24
+    # Forward bound for autopilot grading: under event-based outcomes an
+    # episode resolves on event completion, so the bound is the 1008h
+    # event censoring cap, not a fixed 24h forward slice.
+    backtest_autopilot_forward_hours: int = 1008
     backtest_autopilot_feature_source: str = "sql"
     backtest_drift_precision_margin: float = 0.15  # precision@10 drop vs previous run
     backtest_drift_return_floor: float = -10.0  # median forward return below this = drift
@@ -958,8 +964,11 @@ class Settings(BaseSettings):
     # Only assets whose latest DexScreener snapshot is inside this window are
     # refresh candidates: older pairs are overwhelmingly dead (40-60% of pairs
     # are gone from DexScreener within days) and refreshing them cannot price
-    # any feature point, since a label needs a snapshot inside the point's
-    # 24h forward window.
+    # any feature point. This is a refresh-economics bound, NOT the label
+    # horizon: under event-based labels a point's forward path can span up
+    # to the 1008h censoring cap, and assets with open events are kept
+    # priced by the forward-window snapshot stage (ingestion/service.py),
+    # not by this discovery refresh.
     dexscreener_refresh_alive_hours: int = 72
     first_buy_swap_tx_limit: int = 8
     first_buy_swap_cache_seconds: float = 300.0

@@ -70,6 +70,9 @@ def settings() -> Settings:
         features_retention_cadence_hours=24.0,
         features_retention_pending_hours=24.0,
         features_retention_resolving_hours=72.0,
+        # Pinned explicitly: these fixtures exercise Rule 6 mechanics at a
+        # 168h horizon; the production default is now the 1008h event cap.
+        features_retention_mission_horizon_hours=168.0,
         features_retention_latest_per_asset=2,
         features_retention_max_rows_per_pass=0,
         features_retention_batch_size=1000,
