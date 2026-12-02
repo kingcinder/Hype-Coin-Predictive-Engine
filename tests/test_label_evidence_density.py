@@ -4,10 +4,19 @@ Before this change every label generator wrote collapse=0 whenever at
 least one future snapshot existed at any price — so the most thinly
 observed (and most death-prone) tokens trained as non-collapsers, the
 same poisoning dbfe727 fixed for outcome labels. A zero now requires
-forward-evidence density: enough snapshots across the window, including
-at least one in its final quartile. Otherwise the point is censored —
-no collapse label is written. A collapse=1 needs only the observation
+forward-evidence sufficiency. Otherwise the point is censored — no
+collapse label is written. A collapse=1 needs only the observation
 itself, so positives are never gated.
+
+Sufficiency is judged on event semantics (S05 redesign): against the
+span the zero claims — decision point to the episode's resolution —
+and against the resolution the path actually carries, not a snapshot
+count scaled to a fixed window. The path must demonstrate a cadence
+fine enough to divide the claimed span, and coverage must be free of
+holes out of proportion to the cadence around them (head, tail, and
+interior alike). A fully-observed 45-minute fast-lane event earns its
+labels on its own span; a sparse 3-week hourly path is judged on
+hourly terms; thin or holey evidence is censored, never zeroed.
 """
 
 from __future__ import annotations
@@ -21,6 +30,7 @@ from forecast.labels import (
     LABEL_FORWARD_MAX_GAIN,
     LABEL_IGNITION,
     LabelEngine,
+    event_evidence_sufficient,
     forward_evidence_sufficient,
     seed_labels_at_feature_timestamps,
 )
@@ -68,10 +78,112 @@ def test_evidence_too_few_snapshots_is_insufficient() -> None:
     assert not forward_evidence_sufficient(stamps, start=START, window=WINDOW)
 
 
-def test_evidence_minimum_scales_with_window() -> None:
+def test_evidence_two_points_cannot_establish_cadence() -> None:
+    # Retired semantics: the old rule's minimum scaled with the window
+    # (ceil(window/6h) = 1 for a 6h window), so these two stamps passed.
+    # Under event semantics two points demonstrate no cadence — there is
+    # nothing to judge coverage against — so the claim is censored.
     short = timedelta(hours=6)
     stamps = [_ts(1), _ts(5.5)]
-    assert forward_evidence_sufficient(stamps, start=START, window=short)
+    assert not forward_evidence_sufficient(stamps, start=START, window=short)
+
+
+def test_evidence_short_dense_span_at_its_own_cadence() -> None:
+    # A 45-minute span fully observed at 5-minute cadence earns its
+    # zero on its own terms; the old count rule keyed to a long window
+    # could never judge this span at all.
+    stamps = [START + timedelta(minutes=5 * k) for k in range(1, 10)]
+    assert forward_evidence_sufficient(stamps, start=START, window=timedelta(minutes=45))
+
+
+# ── event-span form (S05): judged against the event's own span ─────────────
+
+
+def _event_end(hours: float) -> datetime:
+    return START + timedelta(hours=hours)
+
+
+def test_event_evidence_fast_lane_event_span_is_sufficient() -> None:
+    # Fixture-1 shape: a 45-minute ignition confirmed at ~6.17h, observed
+    # throughout at 5-minute fast-lane cadence. The claimed span ends at
+    # the event's resolution, not at the 1008h cap.
+    stamps = [START + timedelta(minutes=5 * k) for k in range(1, 75)]
+    assert event_evidence_sufficient(stamps, start=START, end=_event_end(6.1667))
+
+
+def test_event_evidence_fast_lane_span_judged_against_cap_is_insufficient() -> None:
+    # The same fast-lane coverage cannot earn a zero over the whole cap:
+    # the tail beyond the event is one long hole. Callers must claim the
+    # span they actually resolved.
+    stamps = [START + timedelta(minutes=5 * k) for k in range(1, 75)]
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(1008))
+
+
+def test_event_evidence_sparse_three_week_hourly_path_is_sufficient() -> None:
+    # A 3-week hourly path with realistic dropouts (pairs missing a wave
+    # here and there, one 3h gap) is judged on hourly terms and passes:
+    # sufficiency is proportion to the cadence present, not a count
+    # scaled to the span (the old rule would demand 84 snapshots per
+    # 504h at one-per-6h and still know nothing about the gaps).
+    dropped = {h for h in range(1, 505) if h % 97 == 0} | {200, 201}
+    stamps = [_ts(h) for h in range(1, 505) if h not in dropped]
+    assert event_evidence_sufficient(stamps, start=START, end=_event_end(504))
+
+
+def test_event_evidence_blackout_fails_despite_high_count() -> None:
+    # 409 hourly snapshots — far above the old rule's 168 minimum for a
+    # 1008h window, with the final quartile populated — but a 600h
+    # blackout in the middle could hide the very event the zero denies.
+    stamps = [_ts(h) for h in range(1, 101)] + [_ts(h) for h in range(700, 1009)]
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(1008))
+
+
+def test_event_evidence_coarse_prints_over_cap_are_insufficient() -> None:
+    # Three prints, one every two weeks: no cadence fine enough to
+    # divide the claimed span, so no zero is earned over the cap.
+    stamps = [_ts(336), _ts(672), _ts(1008)]
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(1008))
+
+
+def test_event_evidence_head_hole_is_insufficient() -> None:
+    # Coverage that only begins near the end of the span: the head gap
+    # is judged against the cadence of the segment it borders.
+    stamps = [_ts(h) for h in range(500, 505)]
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(504))
+
+
+def test_event_evidence_mixed_resolution_boundary_is_sufficient() -> None:
+    # Hourly lead-in, then a fast-lane segment around the event: the
+    # hourly gaps are ordinary for their side of the boundary and must
+    # not be judged against the fast segment's cadence.
+    stamps = [_ts(1), _ts(2)] + [START + timedelta(minutes=5 * k) for k in range(25, 73)]
+    assert event_evidence_sufficient(stamps, start=START, end=_event_end(6))
+
+
+def test_event_evidence_blackout_inside_fast_segment_is_insufficient() -> None:
+    # A 25-minute hole inside a 5-minute-cadence segment could hide the
+    # peak of a sub-hourly event; the claim is censored.
+    stamps = [START + timedelta(minutes=5 * k) for k in range(1, 25) if not 60 < 5 * k < 85]
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(2))
+
+
+def test_event_evidence_duplicate_timestamps_do_not_break_cadence() -> None:
+    # The same print arriving from two sources (duplicate ts) must not
+    # collapse the demonstrated cadence to zero.
+    stamps = [_ts(h) for h in range(1, 25) for _ in range(2)]
+    assert forward_evidence_sufficient(stamps, start=START, window=WINDOW)
+
+
+def test_event_evidence_end_not_after_start_is_insufficient() -> None:
+    stamps = [_ts(h) for h in range(1, 25)]
+    assert not event_evidence_sufficient(stamps, start=START, end=START)
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(-1))
+
+
+def test_event_evidence_stamps_beyond_end_do_not_count() -> None:
+    # Density after the claimed span cannot earn a claim inside it.
+    stamps = [_ts(1), _ts(2), _ts(30), _ts(31)]
+    assert not event_evidence_sufficient(stamps, start=START, end=_event_end(24))
 
 
 # ── generator integration ────────────────────────────────────────────────────

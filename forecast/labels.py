@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -47,32 +46,129 @@ _EXIT_WINDOW_FRACTION_LABELS: tuple[tuple[float, str], ...] = (
 )
 
 
+# Evidence-sufficiency tuning for event semantics. The constants are
+# properties of the claim a zero label makes, not of any window length:
+# a cadence must be demonstrated before coverage can be judged against
+# it, a hole is a gap out of proportion to the cadence around it, and a
+# cadence that cannot divide the claimed span into a few cells is too
+# coarse to support a claim about that span at all.
+_EVIDENCE_MIN_STAMPS = 3  # fewer points demonstrate no cadence
+_EVIDENCE_HOLE_FACTOR = 3.0  # an interior gap may exceed its local cadence by this
+_EVIDENCE_EDGE_FACTOR = 1.5  # head/tail gaps: stricter — beyond an edge nothing is known
+_EVIDENCE_LOCAL_GAPS = 2  # gaps either side that set a gap's local cadence
+_EVIDENCE_MIN_SPAN_DIVISIONS = 4  # cadence must split the span this finely
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def event_evidence_sufficient(
+    timestamps: Iterable[datetime],
+    *,
+    start: datetime,
+    end: datetime,
+) -> bool:
+    """Whether forward snapshots earn a negative claim over an event span.
+
+    A zero label (no ignition, no collapse) is a claim about the span
+    from the decision point to the episode's resolution — the confirmed
+    peak/trough, or the censoring point where observation gave out — so
+    sufficiency is judged against that span and against the resolution
+    the path actually carries, never against a fixed window or a count
+    scaled to one. The path must first demonstrate a cadence (at least
+    three distinct snapshots; its median gap must divide the claimed
+    span into at least four cells, so a handful of coarse prints cannot
+    earn a zero over weeks). Coverage is then hole-based: every gap
+    must stay within a small factor of the cadence around it — the
+    head and tail gaps held stricter, since beyond an edge the price
+    is simply unknown — so an unobserved stretch long enough to hide
+    the denied event, at the resolution the path itself set, fails the
+    claim however many snapshots surround it. Mixed
+    resolution is judged locally: an hourly lead-in does not poison a
+    fast-lane segment, and a fast segment does not excuse an hourly
+    blackout. Thin or holey evidence returns False and the point is
+    censored; it never degrades into a fabricated zero. Positives are
+    never gated by this predicate — the observed pump or crash is
+    itself the evidence — so callers gate only the zero case.
+    """
+    start_utc = ensure_utc(start)
+    end_utc = ensure_utc(end)
+    if end_utc <= start_utc:
+        return False
+    stamps = sorted({ensure_utc(ts) for ts in timestamps if start_utc < ensure_utc(ts) <= end_utc})
+    if len(stamps) < _EVIDENCE_MIN_STAMPS:
+        return False
+    span_seconds = (end_utc - start_utc).total_seconds()
+    gaps = [
+        (later - earlier).total_seconds()
+        for earlier, later in zip(stamps, stamps[1:], strict=False)
+    ]
+    cadence = _median(gaps)
+    if cadence <= 0:
+        return False
+    if cadence > span_seconds / _EVIDENCE_MIN_SPAN_DIVISIONS:
+        return False
+
+    def exceeds(gap: float, reference: float, factor: float = _EVIDENCE_HOLE_FACTOR) -> bool:
+        return gap > factor * reference
+
+    # The head and tail gaps are judged against the single gap of the
+    # segment they border, and more strictly than interior gaps: an
+    # interior hole is at least bounded by observed prices on both
+    # sides, while beyond an edge the price is simply unknown. The tail
+    # test is what replaces the old final-quartile rule — coverage must
+    # reach the claimed end, at the cadence the path carries there.
+    head_gap = (stamps[0] - start_utc).total_seconds()
+    if exceeds(head_gap, gaps[0], _EVIDENCE_EDGE_FACTOR):
+        return False
+    tail_gap = (end_utc - stamps[-1]).total_seconds()
+    if exceeds(tail_gap, gaps[-1], _EVIDENCE_EDGE_FACTOR):
+        return False
+    # An interior gap is a hole only when it is out of proportion to the
+    # cadence on BOTH sides of it. Judging against each side separately
+    # is what makes mixed resolution work: at a cadence boundary (an
+    # hourly lead-in meeting a fast-lane segment) a gap is ordinary for
+    # one of its sides, while a true blackout is anomalous for both.
+    # The first and last gaps have only one interior side; their other
+    # reference is the head/tail gap of the segment they belong to.
+    for index, gap in enumerate(gaps):
+        before = gaps[max(0, index - _EVIDENCE_LOCAL_GAPS) : index] if index > 0 else [head_gap]
+        after = (
+            gaps[index + 1 : index + 1 + _EVIDENCE_LOCAL_GAPS]
+            if index < len(gaps) - 1
+            else [tail_gap]
+        )
+        references = [_median(side) for side in (before, after) if side]
+        if references and all(exceeds(gap, reference) for reference in references):
+            return False
+    return True
+
+
 def forward_evidence_sufficient(
     timestamps: Iterable[datetime],
     *,
     start: datetime,
     window: timedelta,
 ) -> bool:
-    """Whether forward snapshots earn a collapse=0 label for a window.
+    """Whether forward snapshots earn a negative label over ``window``.
 
-    A non-collapse is a claim about the whole forward window, so it is
-    only as good as the observation coverage behind it: at least one
-    snapshot per six hours of window (scaling with window length) and at
-    least one snapshot in the window's final quartile. Snapshots outside
-    ``(start, start + window]`` do not count. A collapse=1 needs no such
-    density — the observed crash is itself the evidence — so callers gate
-    only the zero case with this predicate.
+    Window form of :func:`event_evidence_sufficient`: the claimed span
+    is ``(start, start + window]`` and sufficiency is judged on that
+    span's own terms — cadence demonstrated by the path, coverage free
+    of holes at that cadence — not by a snapshot count scaled to the
+    window length. Event-based callers that know the episode's true
+    resolution point should call :func:`event_evidence_sufficient`
+    with that ``end`` instead of a nominal window.
     """
     if window <= timedelta(0):
         return False
     start_utc = ensure_utc(start)
-    end = start_utc + window
-    stamps = [ensure_utc(ts) for ts in timestamps if start_utc < ensure_utc(ts) <= end]
-    minimum = max(1, math.ceil(window.total_seconds() / (6 * 3600)))
-    if len(stamps) < minimum:
-        return False
-    final_quartile_start = end - window / 4
-    return any(ts >= final_quartile_start for ts in stamps)
+    return event_evidence_sufficient(timestamps, start=start_utc, end=start_utc + window)
 
 
 @dataclass(frozen=True)
