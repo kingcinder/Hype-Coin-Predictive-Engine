@@ -34,17 +34,22 @@ established practice rather than rediscovering it.
     `t`, test on `(t, t+h]`, roll forward. This is the canonical approach for
     financial forecasting and is what the engine's forecast layer already uses
     (chronological 70/30 split with a purge).
-  - **Purging**: remove training samples whose *label windows* overlap the test
-    period. Because this engine's labels are computed over a forward window
-    (`forecast_forward_hours = 24`), any training sample whose `[ts, ts+24h)`
-    window touches the test start must be dropped from training.
+  - **Purging**: remove training samples whose *label spans* overlap the test
+    period. Because this engine's labels are event outcomes, each sample's
+    label span is its own event span — decision time to the event's
+    resolution (confirmed peak/trough) or to censoring at the 1008h cap —
+    so any training sample whose event span touches the test start must be
+    dropped from training. (This replaces the fixed `[ts, ts+24h)` window
+    span of the retired 24h-horizon design: a sample's span is however
+    long its event actually took, 45 minutes to 4–5 weeks.)
   - **Embargoing**: additionally drop a buffer of observations immediately
     after the test period from training, to kill serial-correlation leakage
     from features that use trailing windows (e.g. 7-day velocities). Standard
     guidance (López de Prado 2018) is an embargo at least as long as the label
-    horizon; for this system the embargo is the 24h forward horizon.
-- **Decision adopted:** walk-forward partitions with purge ≥ 24h and embargo ≥
-  24h, matching the engine's existing forecast split discipline, and explicitly
+    horizon; for this system the embargo is derived from the samples' actual
+    event spans, not a fixed horizon.
+- **Decision adopted:** walk-forward partitions with purge and embargo derived
+  from actual event spans, matching the engine's forecast split discipline, and explicitly
   separating the *evaluation* of the rules/ensemble (which is a measurement of
   the production path) from the *training* of the ML layer (which already
   enforces purge internally).
