@@ -244,7 +244,13 @@ def collect_day_cohorts(
     features built (never persisted) at its decision point."""
     asset_ids = _asset_ids_with_snapshots(session, start=start, end=end)
     first: dict[tuple[date, int], ReplayEntry] = {}
-    for entry in iter_replay_entries(session, asset_ids=asset_ids, start=start, end=end):
+    # This instrument is designed against the fixed 24h replay slice
+    # ("fully-observed days", MFE graded within 6h of entry); pin the
+    # window explicitly so the replay harness's event-episode default
+    # (the censoring cap) does not silently change what it measures.
+    for entry in iter_replay_entries(
+        session, asset_ids=asset_ids, start=start, end=end, forward_hours=24
+    ):
         first.setdefault((entry.decision_ts.date(), entry.asset_id), entry)
     by_decision: dict[datetime, list[ReplayEntry]] = {}
     for entry in first.values():

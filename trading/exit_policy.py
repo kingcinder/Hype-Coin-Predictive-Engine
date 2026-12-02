@@ -59,8 +59,14 @@ semantics applied to the entry's own impact-adjusted entry price and
 forward rows). Stored harvest labels are NOT read: they are keyed to
 label-engine decision points at raw snapshot prices, a different
 entry basis than the replay's impact-adjusted entries. Any position
-still open at the window's last print is liquidated at that print —
+still open at the episode's last print is liquidated at that print —
 for the policy and both benchmarks alike — so gains are comparable.
+Episodes are event episodes (``backtest.replay``): they end at the
+event's confirmed peak -> trough resolution or the
+``forecast_event_cap_hours`` censoring cap, never at a fixed 24h
+horizon — the ``horizon_gain_pct`` benchmark is therefore "hold to
+the episode's resolution", the event-based successor of the old
+fixed-horizon sell-all.
 """
 
 from __future__ import annotations
@@ -428,7 +434,7 @@ def _policy_gain(policy: ExitPolicy, entry: ReplayEntry, snapshots: list[ExitSna
 
 def _ladder_gain(entry: ReplayEntry, *, settings: Settings) -> float:
     """The fixed-ladder benchmark: rungs only, remainder out at the
-    window's last print. No arming, no tranches, no trail."""
+    episode's last print. No arming, no tranches, no trail."""
     qty_total = _entry_qty(entry.entry_price)
     remaining = 1.0
     rungs_hit = 0
@@ -480,7 +486,11 @@ def replay_exit_rows(
         asset_ids=asset_ids,
         start=start,
         end=end,
-        forward_hours=settings.forecast_forward_hours,
+        # Event episodes (event redesign): entries resolve over the
+        # event span — entry -> confirmed peak -> trough — bounded by
+        # the censoring cap, NOT the 24h forecast window. A position's
+        # exit is graded against when its event actually completes.
+        forward_hours=settings.forecast_event_cap_hours,
         size_sol=_ENTRY_SIZE_SOL,
         slip_pct=_SLIP_PCT,
         fee_pct=_FEE_PCT,

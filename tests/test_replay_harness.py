@@ -5,7 +5,9 @@ evaluators: it prices entries at the NEXT snapshot with market impact and
 attaches causal forward paths only. These tests pin the causality contract
 — nothing observed after the replay end may influence an entry, every
 forward row sits inside the decision's forward window, and decision points
-whose window is not fully observed are skipped, never truncated.
+whose window is not fully observed are skipped, never truncated (the
+event-completion exception to that skip rule is pinned in
+``tests/test_event_exit_signals.py``).
 """
 
 from __future__ import annotations
@@ -93,7 +95,12 @@ def test_entry_priced_at_next_snapshot_with_impact(session):
     asset = _seed_series(session, points)
     entries = list(
         iter_replay_entries(
-            session, asset_ids=[asset.id], start=T0, end=T0 + 25 * H, step_hours=25.0
+            session,
+            asset_ids=[asset.id],
+            start=T0,
+            end=T0 + 25 * H,
+            step_hours=25.0,
+            forward_hours=24,
         )
     )
     assert len(entries) == 1
@@ -111,7 +118,9 @@ def test_replay_ignores_snapshots_observed_after_decision(session):
     asset = _seed_series(session, _hourly(48, lambda h: 1.50 if h >= 3 else 1.00))
     end = T0 + 48 * H
     before = list(
-        iter_replay_entries(session, asset_ids=[asset.id], start=T0, end=end, step_hours=6.0)
+        iter_replay_entries(
+            session, asset_ids=[asset.id], start=T0, end=end, step_hours=6.0, forward_hours=24
+        )
     )
     assert before
     assert before[0].path.max_gain_pct == pytest.approx(1.50 / 1.05 - 1, rel=1e-6)
@@ -130,7 +139,9 @@ def test_replay_ignores_snapshots_observed_after_decision(session):
     session.commit()
 
     after = list(
-        iter_replay_entries(session, asset_ids=[asset.id], start=T0, end=end, step_hours=6.0)
+        iter_replay_entries(
+            session, asset_ids=[asset.id], start=T0, end=end, step_hours=6.0, forward_hours=24
+        )
     )
     assert after == before
 
@@ -141,7 +152,12 @@ def test_feature_timestamps_precede_label_window(session):
     asset = _seed_series(session, _hourly(48, lambda h: 1.0 + 0.01 * h))
     entries = list(
         iter_replay_entries(
-            session, asset_ids=[asset.id], start=T0, end=T0 + 48 * H, step_hours=3.0
+            session,
+            asset_ids=[asset.id],
+            start=T0,
+            end=T0 + 48 * H,
+            step_hours=3.0,
+            forward_hours=24,
         )
     )
     assert entries
@@ -183,7 +199,9 @@ def test_decisions_without_a_full_forward_window_are_skipped(session):
     asset = _seed_series(session, _hourly(29, lambda _h: 1.00))
     end = T0 + 29 * H
     entries = list(
-        iter_replay_entries(session, asset_ids=[asset.id], start=T0, end=end, step_hours=1.0)
+        iter_replay_entries(
+            session, asset_ids=[asset.id], start=T0, end=end, step_hours=1.0, forward_hours=24
+        )
     )
     # Entry lands one hour after the decision, so the last decision whose
     # entry window (entry_ts + 24h) fits inside the replay is T0+4h.
