@@ -132,7 +132,11 @@ class DiscreteHazardModel:
         self.cap_hours = horizon
         if bin_edges is not None:
             edges = tuple(float(e) for e in bin_edges)
-            if len(edges) < 2 or edges[0] != 0.0 or any(b <= a for a, b in zip(edges, edges[1:])):
+            if (
+                len(edges) < 2
+                or edges[0] != 0.0
+                or any(b <= a for a, b in zip(edges, edges[1:], strict=False))
+            ):
                 raise ValueError("bin_edges must start at 0 and be strictly increasing")
             if edges[-1] < horizon:
                 edges = (*edges, horizon)
@@ -164,7 +168,7 @@ class DiscreteHazardModel:
         edges = self.bin_edges
         survival = 1.0
         curve: list[float] = [survival]
-        for lo, hi in zip(edges, edges[1:]):
+        for lo, hi in zip(edges, edges[1:], strict=False):
             # Risk set for (lo, hi]: observations whose span extends past lo
             # (an observation ending exactly at lo has already exited).
             at_risk = len(observed) - bisect_right(observed, lo)

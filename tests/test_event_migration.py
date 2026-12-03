@@ -14,7 +14,7 @@ schema state: every column except the two 0044 additions.
 from __future__ import annotations
 
 import importlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from alembic.operations import Operations
@@ -55,8 +55,8 @@ def _seeded_engine():
             forecasts.insert().values(
                 id=1,
                 asset_id=42,
-                decision_ts=datetime(2026, 12, 1, tzinfo=timezone.utc),
-                observed_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+                decision_ts=datetime(2026, 12, 1, tzinfo=UTC),
+                observed_at=datetime(2026, 12, 1, tzinfo=UTC),
                 p_ignition_24h=0.25,
                 p_collapse_24h=0.1,
                 expected_hours_to_peak=12.0,

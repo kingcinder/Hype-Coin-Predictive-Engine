@@ -84,7 +84,7 @@ def _fixture1_price(t_hours: float) -> float:
     anchors = _FIXTURE1_ANCHORS
     if t_hours <= anchors[0][0]:
         return anchors[0][1]
-    for (t_a, p_a), (t_b, p_b) in zip(anchors, anchors[1:]):
+    for (t_a, p_a), (t_b, p_b) in zip(anchors, anchors[1:], strict=False):
         if t_a <= t_hours <= t_b:
             if t_b == t_a:
                 return p_b

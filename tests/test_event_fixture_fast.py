@@ -76,7 +76,6 @@ _DOWN_NOISE = (0.02, -0.02, 0.01, -0.03, 0.00, 0.03, -0.01, 0.01)
 
 def _price_at(step: int) -> float:
     """Deterministic fixture price at a 5-minute step index."""
-    t_hours = step * 5 / 60.0
     if step < 120:  # idle, t < 10h
         return 1.00 * (1.0 + _IDLE_NOISE[step % len(_IDLE_NOISE)])
     if step <= 129:  # ignition, 10h <= t <= 10.75h
