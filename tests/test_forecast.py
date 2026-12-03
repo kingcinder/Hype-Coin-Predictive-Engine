@@ -141,7 +141,8 @@ def test_event_cap_hazard_fits_use_event_times_beyond_legacy_window(session) -> 
     production; 72h here), not by the retired 24h forward window. A peak at
     hour 30 and a trough at hour 41 — both invisible inside 24h — must be
     measured at their true times, censored samples must be censored at the
-    cap, and the survival curves must span cap + 1 bins."""
+    cap, and the survival curves must span the full cap (on S07's tiered
+    bins: 33 edges at a 72h cap — hourly to 24h, then 6-hourly)."""
     peak_prices = [1.0] * 73
     peak_prices[30] = 3.0
     crash_prices = [1.0] * 41 + [0.2] * 32
@@ -163,16 +164,22 @@ def test_event_cap_hazard_fits_use_event_times_beyond_legacy_window(session) -> 
     peak_fit = engine._fit_peak_hazard(session, samples)
     assert peak_fit.event_count == 1
     assert peak_fit.at_risk_count == 3
-    assert len(peak_fit.curve) == EVENT_CAP_HOURS + 1
-    # 1 event in 3 at risk at hour 30: survival 1.0 through hour 29, then 2/3.
-    assert peak_fit.mean_time_to_peak == pytest.approx(58.167, abs=0.01)
+    # S07 tiered binning at a 72h cap: 25 hourly edges (0-24h) + 8
+    # six-hourly edges (30-72h) = 33 curve points spanning the cap.
+    assert len(peak_fit.curve) == len(peak_fit.bin_edges) == 33
+    assert peak_fit.bin_edges[-1] == EVENT_CAP_HOURS
+    # 1 event in 3 at risk at hour 30: KM survival 1.0 to the 30h edge,
+    # then 2/3; restricted mean (trapezoidal) = 24 + 5 + 28 = 57.0.
+    assert peak_fit.mean_time_to_peak == pytest.approx(57.0, abs=0.01)
 
     collapse_fit = engine._fit_hazard(session, samples)
     assert collapse_fit.event_count == 1
     assert collapse_fit.at_risk_count == 3
-    assert len(collapse_fit.curve) == EVENT_CAP_HOURS + 1
-    # 1 event in 3 at risk at hour 41: survival 1.0 through hour 40, then 2/3.
-    assert collapse_fit.mean_time_to_collapse == pytest.approx(61.833, abs=0.01)
+    assert len(collapse_fit.curve) == len(collapse_fit.bin_edges) == 33
+    assert collapse_fit.bin_edges[-1] == EVENT_CAP_HOURS
+    # Event at hour 41 lands in the [36, 42) bin: survival 1.0 to the
+    # 42h edge, then 2/3; restricted mean = 36 + 5 + 20 = 61.0.
+    assert collapse_fit.mean_time_to_collapse == pytest.approx(61.0, abs=0.01)
 
 
 def test_event_cap_phase_conditioned_peak_hazards_preserved(session) -> None:
@@ -207,16 +214,19 @@ def test_event_cap_phase_conditioned_peak_hazards_preserved(session) -> None:
     assert set(fits) == {"ignition", "seeding"}
     for fit in fits.values():
         assert fit.event_count == 1
-        assert len(fit.curve) == EVENT_CAP_HOURS + 1
-    # Single-sample buckets: the sole event fires at its true hour, so the
-    # mean is hour - 0.5 under the discrete-survival mean formula.
+        # S07 tiered bins at a 72h cap: 33 edges (see the fits test above).
+        assert len(fit.curve) == len(fit.bin_edges) == 33
+    # Single-sample buckets under S07's restricted-mean (trapezoidal)
+    # estimator: the ignition event at hour 2 drops survival at the 2h
+    # edge (mean 1.5); the seeding event at hour 60 drops it at the 60h
+    # edge of a 6h-wide bin (mean 54 + 3 = 57.0).
     assert fits["ignition"].mean_time_to_peak == pytest.approx(1.5)
-    assert fits["seeding"].mean_time_to_peak == pytest.approx(59.5)
+    assert fits["seeding"].mean_time_to_peak == pytest.approx(57.0)
 
     collapse_fits = engine._fit_phase_hazards(session, samples)
     assert set(collapse_fits) == {"ignition", "seeding"}
     for fit in collapse_fits.values():
-        assert len(fit.curve) == 0 or len(fit.curve) == EVENT_CAP_HOURS + 1
+        assert len(fit.curve) == 0 or len(fit.curve) == len(fit.bin_edges) == 33
 
 
 def test_forecast_engine_trains_and_predicts_collapse(session) -> None:
