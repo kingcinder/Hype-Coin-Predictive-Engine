@@ -488,6 +488,32 @@ or `STATE.md` existed before 2026-09-09.
     feasible exit — and the production code was NOT changed to
     fit the test.
 
+- **FULL GATE — FAILED at step 1 (`ruff check .`); sequence
+  STOPPED per the stage brief (no push, no deploy).** Before the
+  gate, a mechanical `ruff format` pass normalized 13 drifted
+  files (commit de223cb; line joins/splits only — the parallel
+  branches were formatted under a shorter line length than the
+  repo config). The gate (log:
+  `~/workspace/event-build/gate-run.log`) then failed its first
+  step with 6 lint errors, all pre-existing in merged stream
+  code, none in gates-stage files:
+  - `forecast/hazard.py:135` and `:167` — B905 `zip()` without
+    `strict=` (offset zips `zip(edges, edges[1:])`; the correct
+    mechanical fix is an explicit `strict=False`).
+  - `tests/test_fast_lane_labels.py:87` — B905, same shape.
+  - `tests/test_event_fixture_fast.py:79` — F841 unused
+    `t_hours` assignment.
+  - `tests/test_event_migration.py:58,59` — UP017
+    `datetime.UTC` alias (ruff autofixable).
+  Remedy is six mechanical edits + a full gate re-run from the
+  top; NOT applied — the stage brief reserves that call ("a
+  failed gate stops the sequence"). Steps 2–6 of the gate
+  (format check, mypy, broken imports, declared deps, lock sync,
+  pytest + coverage) never ran, so the tree has NO full-gate
+  verdict yet. Event-family status at the stop: 194 passed +
+  fixtures 9/9 (see above). Stages 5–7 (push, deploy, full run +
+  census) are blocked on a green gate.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
