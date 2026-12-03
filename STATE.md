@@ -340,6 +340,61 @@ or `STATE.md` existed before 2026-09-09.
   THERE (their censoring time under event generation is the cap,
   not the legacy window).
 
+## EVENT BUILD — GATES STAGE (gates-stage owner, 2026-12-02)
+
+- **S12 writer/API ADJUDICATED — NOT MERGED (superseded, not
+  defective).** Reviewed from the commit itself (0764e3c; its
+  completion report never reached the parent) and verified on its
+  own branch: its 10 writer-event tests pass and the api+schema
+  neighbors pass (25). The ruling is duplication, per the same
+  pattern as S01/S03/S04/S06. S12 branched before S11 landed and
+  before the foundation writer existed in its world; by landing
+  time its whole brief was already covered on the integrated tree
+  by richer implementations:
+  - *Writer:* S12 extends `upsert_forecast` with optional
+    `p_event` / `event_cap_hours` / `censoring` kwargs (details
+    mirror + hasattr-guarded column carry). The canonical event
+    writer is S11's adopted `upsert_event_forecast` — the only
+    live event writer, called solely by
+    `forecast/event_engine.py` — which fills ALL FOUR event
+    columns (p_event, p_collapse_event, expected_peak_gain_pct,
+    event_cap_hours), mirrors the legacy NOT NULL columns, and
+    stamps details `horizon_semantics="event_cap"` +
+    `event_cap_hours`. S12's path would be a second event-writing
+    mechanism with divergent conventions (no p_collapse_event
+    column, no event_cap_hours column, no horizon_semantics
+    stamp, an unconsumed `censoring` details key) — exactly what
+    the one-live-writer rule forbids. Verified from source:
+    nothing in the integrated tree calls `upsert_forecast` with
+    event kwargs (its only caller is the v1 engine) and nothing
+    references S12's `forecast_p_event` /
+    `forecast_event_details` / `EVENT_CENSORING_*` additions.
+  - *API mirror:* S19's `ForecastRow` already carries `p_event`
+    + `denomination`, filled in `api/main.py::_forecast_row` via
+    the denomination contract (`view_forecast` →
+    `extract_p_event`, column-then-details). S12's
+    model-validator backfill duplicates that fallback for a
+    carrier (details-mirrored p_event) the canonical writer
+    never produces.
+  - *Readers:* `forecast_p_event` duplicates S19's
+    `extract_p_event`; `forecast_event_details`' `censoring`
+    provenance has neither a producer on the canonical path nor
+    a consumer. The engine.py comment hunk is NOT adopted: its
+    premise (event emission through the v1 emission block) is
+    false on this tree — emission lives in
+    EventForecastEngine → `upsert_event_forecast` — so the
+    comment would mislead.
+  - **S19 cross-check ANSWERED from source:** v2 collapse is
+    stored in the `p_collapse_event` **column** by
+    `upsert_event_forecast`; S19's `extract_p_collapse` reads
+    that attribute first, then `details["p_collapse_event"]`,
+    then the stored `p_collapse_24h` column — live and correct.
+    `p_event` likewise: the column (filled by the canonical
+    writer) is the primary carrier S19 reads; the details
+    fallback exists in the contract but the canonical writer
+    does not mirror p_event into details. S12 introduces no
+    third location for either value. No reconciliation needed.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
