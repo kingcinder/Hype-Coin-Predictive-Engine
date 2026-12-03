@@ -19,6 +19,8 @@ from features.definitions import FEATURE_NAMES
 from forecast.hazard import DiscreteHazardModel, HazardFit
 from forecast.labels import (
     LABEL_COLLAPSE,
+    LABEL_HOURS_TO_PEAK,
+    LABEL_HOURS_TO_TROUGH,
     LABEL_IGNITION,
     LabelEngine,
     seed_labels_at_feature_timestamps,
@@ -338,6 +340,14 @@ class Sample:
     # (linearly interpolated between snapshots). Used to report TEST metrics on
     # real-only samples; dense labels stay in TRAINING either way.
     label_source: str = ""
+    # When this sample's label outcome became fully determined: the event's
+    # resolution time (decision ts + the later of hours-to-peak /
+    # hours-to-trough) when the event fired, or the censoring time when it
+    # did not. The training split derives its embargo from this span, not
+    # from a global window constant. None = span unknown (samples built
+    # outside _collect_samples); the split then falls back to
+    # ts + the configured forward window, the legacy rule.
+    event_end: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -529,12 +539,24 @@ class ForecastEngine:
         forward = timedelta(hours=self.settings.forecast_forward_hours)
         targets: dict[tuple[int, datetime], dict[str, int]] = defaultdict(dict)
         sources: dict[tuple[int, datetime], str] = {}
+        # The event span of each decision point: the later of its persisted
+        # hours-to-peak / hours-to-trough. The label pair is only fully
+        # determined once both extremes of the forward path are observed,
+        # so this is when the sample's outcome actually resolves.
+        event_hours: dict[tuple[int, datetime], float] = {}
         for label in session.scalars(
             select(models.Label).where(models.Label.observed_at <= decision_ts)
         ).all():
+            key = (label.asset_id, ensure_utc(label.ts))
+            if label.label_type in (LABEL_HOURS_TO_PEAK, LABEL_HOURS_TO_TROUGH):
+                try:
+                    hours = float(label.label_value)
+                except (TypeError, ValueError):
+                    continue
+                event_hours[key] = max(event_hours.get(key, 0.0), hours)
+                continue
             if label.label_type not in (LABEL_IGNITION, LABEL_COLLAPSE):
                 continue
-            key = (label.asset_id, ensure_utc(label.ts))
             targets[key][label.label_type] = 1 if label.label_value == "1" else 0
             if label.label_source:
                 sources[key] = label.label_source
@@ -547,6 +569,17 @@ class ForecastEngine:
             features = self._features_at(session, asset_id, ts)
             if not features:
                 continue
+            fired = values[LABEL_IGNITION] == 1 or values[LABEL_COLLAPSE] == 1
+            span_hours = event_hours.get((asset_id, ts))
+            if fired and span_hours is not None:
+                event_end = ts + timedelta(hours=span_hours)
+            else:
+                # A negative (or uninstrumented) sample's outcome is only
+                # determined when observation ends — its censoring time,
+                # which under the current label generation is the full
+                # forward window (the gate above has already required that
+                # window to elapse by decision_ts).
+                event_end = ts + forward
             samples.append(
                 Sample(
                     asset_id=asset_id,
@@ -555,6 +588,7 @@ class ForecastEngine:
                     y_ignition=values[LABEL_IGNITION],
                     y_collapse=values[LABEL_COLLAPSE],
                     label_source=sources.get((asset_id, ts), ""),
+                    event_end=event_end,
                 )
             )
         return samples
@@ -572,29 +606,37 @@ class ForecastEngine:
     # ------------------------------------------------------------------- train
 
     def _training_split(self, samples: list[Sample]) -> tuple[list[Sample], list[Sample]] | None:
-        """Chronological 70/30 split with a per-asset label-window embargo.
+        """Chronological 70/30 split with a per-asset, per-sample embargo.
 
-        A sample's label is the asset's outcome over the forward window
-        ``[ts, ts + forward)``, so a test label leaks iff its window overlaps
-        a train label window *for the same asset* — labels are computed from
-        each asset's own price history, and features are point-in-time at
-        ``ts``, so overlapping windows across *different* assets share no
-        price data and are not leakage. The old rule purged against the
-        single global cutoff ``train[-1].ts + forward``: with samples
-        clustered on a few days, the newest sample sits < 24h past the 70%
-        cut and the whole test set is purged even though most test assets
-        never appear in train at all.
+        A sample's label is the asset's outcome over its event span
+        ``[ts, event_end)`` — from the decision point to the moment the
+        outcome is fully determined (the event's peak/trough resolution,
+        or the censoring time for negatives) — so a test label leaks iff
+        its span overlaps a train span *for the same asset*: labels are
+        computed from each asset's own price history, and features are
+        point-in-time at ``ts``, so overlapping spans across *different*
+        assets share no price data and are not leakage.
 
-        The embargo is therefore evaluated per asset: a test sample survives
-        iff no train sample of the same asset has an overlapping label
-        window. Because the split is chronological (every train ``ts`` is
-        ``<=`` every test ``ts``), a test window ``[t, t + forward)``
-        overlaps a same-asset train window ``[s, s + forward)`` iff
-        ``t < s + forward``, so the check reduces exactly to ``t >=
-        max_train_ts[asset] + forward`` — no approximation, and for
-        single-asset data it is byte-for-byte the old rule. If the embargo
-        still empties the test set, the honest answer stays ``None``: there
-        is no fallback that restores embargoed rows.
+        The embargo is derived from each train sample's ACTUAL span, not
+        from a global constant. ``event_end`` is populated at collection
+        from the persisted hours-to-peak / hours-to-trough labels; samples
+        without span information fall back to ``ts + forward``, which makes
+        the rule byte-for-byte the old fixed-window embargo for legacy
+        samples. A flat 24h embargo would leak for a train sample whose
+        event took three weeks to resolve; a flat 1008h embargo would
+        purge test rows behind train events that resolved in 45 minutes.
+
+        Because the split is chronological (every train ``ts`` is ``<=``
+        every test ``ts``) and decision points are unique per asset, a
+        test span ``[t, e_t)`` overlaps a same-asset train span
+        ``[s, e_s)`` iff ``t < e_s`` — the ``s < e_t`` half of the overlap
+        condition is automatic since ``s <= t < e_t`` for any positive
+        test span, and a zero-length test span at ``t`` can only share
+        data with a train span starting at ``t`` itself, which uniqueness
+        rules out. The check therefore reduces exactly to ``t >=`` the
+        maximum train span end for that asset — no approximation. If the
+        embargo still empties the test set, the honest answer stays
+        ``None``: there is no fallback that restores embargoed rows.
         """
         samples = sorted(samples, key=lambda sample: sample.ts)
         split = max(1, int(len(samples) * 0.7))
@@ -602,16 +644,18 @@ class ForecastEngine:
         if len(train) < 5 or not test:
             return None
         forward = timedelta(hours=self.settings.forecast_forward_hours)
-        last_train_ts: dict[int, datetime] = {}
+
+        def span_end(sample: Sample) -> datetime:
+            return sample.event_end if sample.event_end is not None else sample.ts + forward
+
+        embargo_end: dict[int, datetime] = {}
         for sample in train:
-            last_train_ts[sample.asset_id] = max(
-                last_train_ts.get(sample.asset_id, sample.ts), sample.ts
-            )
+            end = span_end(sample)
+            embargo_end[sample.asset_id] = max(embargo_end.get(sample.asset_id, end), end)
         purged = [
             sample
             for sample in test
-            if sample.asset_id not in last_train_ts
-            or sample.ts >= last_train_ts[sample.asset_id] + forward
+            if sample.asset_id not in embargo_end or sample.ts >= embargo_end[sample.asset_id]
         ]
         if not purged:
             # No test samples survive the embargo: the honest answer is "no
