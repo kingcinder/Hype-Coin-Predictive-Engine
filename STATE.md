@@ -514,6 +514,37 @@ or `STATE.md` existed before 2026-09-09.
   fixtures 9/9 (see above). Stages 5–7 (push, deploy, full run +
   census) are blocked on a green gate.
 
+- **FULL GATE RE-RUN — six lint fixes APPLIED under parent
+  authorization; gate now fails at step 3 (typecheck), sequence
+  STOPPED again per the brief.** The six authorized mechanical
+  fixes are commit e43d313: `strict=False` pinned on the three
+  offset zips (hazard.py:135 — wrapped by `ruff format`, same
+  expression — and :167; test_fast_lane_labels.py:87; each zip
+  verified as a consecutive-pair offset zip, unequal by
+  construction), F841 unused `t_hours` removed
+  (test_event_fixture_fast.py:79), UP017 `timezone.utc` →
+  `datetime.UTC` (test_event_migration.py:58,59; the UP017
+  autofix's unsorted import + now-unused `timezone` import were
+  completed by the same mechanical import-organization pass —
+  direct fallout of the authorized fix, no other content). Gate
+  re-run from the top (log:
+  `~/workspace/event-build/gate-run-2.log`): step 1
+  `ruff check .` PASS, step 2 `ruff format --check .` PASS
+  (486 files), step 3 `make typecheck` FAIL — one pre-existing
+  mypy error outside the authorized six, in foundation code:
+  `ingestion/fast_lane.py:235` — `float(latest.price_usd)` where
+  mypy reads `price_usd` as `float | None` (the line-219
+  comprehension filter `if r.price_usd` narrows at runtime but
+  not for the type checker; the sibling `entry_row.price_usd`
+  use is guarded at :234). Steps 4–6 (broken imports, declared
+  deps, lock sync, pytest + coverage) never ran — still no
+  full-suite verdict. NOT fixed here: the continuation grant
+  covers only the six lint items and orders a stop on any mypy
+  error. Stages 5–7 remain blocked; the remedy is a one-line
+  narrowing fix in fast_lane.py (guard or assert on
+  `latest.price_usd`, mirroring :234) plus a gate re-run from
+  the top, on the parent's authorization.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
