@@ -163,7 +163,7 @@ def test_forecast_probability_fresh_is_returned(session) -> None:
     )
     session.commit()
 
-    assert FeatureFactory()._forecast_probability(session, asset.id, DECISION) == 0.42
+    assert FeatureFactory()._forecast_probability(session, asset.id, DECISION) == (0.42, "24h")
 
 
 def test_forecast_probability_stale_reads_unknown(session) -> None:
@@ -181,4 +181,4 @@ def test_forecast_probability_stale_reads_unknown(session) -> None:
     )
     session.commit()
 
-    assert FeatureFactory()._forecast_probability(session, asset.id, DECISION) is None
+    assert FeatureFactory()._forecast_probability(session, asset.id, DECISION) == (None, None)
