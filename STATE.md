@@ -320,6 +320,25 @@ or `STATE.md` existed before 2026-09-09.
   from the two new columns and the two details keys. S12's
   integration must still collapse any writer it brings against
   this one — one live event writer at a time.
+- **S09 embargo MERGED** (`event/s09-embargo` @ 085b437, clean
+  merge): Sample.event_end populated at collection from persisted
+  labels (fired + instrumented → ts + max(hours_to_peak,
+  hours_to_trough)); the training split's embargo is per-asset max
+  train span end, span-less samples byte-for-byte the legacy rule.
+  SEAM (1) JUDGED — no fallback re-points to the cap: S09's
+  collector serves LEGACY samples, whose labels are generated over
+  the 24h window, so a legacy negative's censoring time is exactly
+  ts + forecast_forward_hours and a fired-but-uninstrumented
+  legacy sample's outcome is fully determined by that same window
+  end; event samples live in event_engine.py, where the
+  foundation already derives spans from the cap
+  (resolution_hours). Re-pointing the legacy fallback to 1008h
+  would purge honest legacy training sets wholesale. SEAM (2)
+  carried forward for S10: when its two-universe collector lands,
+  event_end population must survive into it, and the EVENT
+  universe's negative/uninstrumented fallbacks take ts + cap
+  THERE (their censoring time under event generation is the cap,
+  not the legacy window).
 
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
