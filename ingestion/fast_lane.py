@@ -231,7 +231,7 @@ class FastLane:
                     break
             if entry_row is None:
                 entry_row = rows[-2]
-            if entry_row.price_usd:
+            if entry_row.price_usd and latest.price_usd:
                 gain = float(latest.price_usd) / float(entry_row.price_usd) - 1.0
                 if gain >= s.fast_lane_trigger_gain:
                     triggers.append("gain")

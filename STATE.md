@@ -545,6 +545,21 @@ or `STATE.md` existed before 2026-09-09.
   `latest.price_usd`, mirroring :234) plus a gate re-run from
   the top, on the parent's authorization.
 
+- **FULL GATE RE-RUN 2 — narrowing fix APPLIED under parent
+  authorization (gates-stage final owner, 2026-12-02).** The
+  condition was verified from source before touching the line:
+  `rows` at fast_lane.py:219 is built by the comprehension
+  filter `if r.price_usd`, so every surviving row — `latest`
+  included — carries a truthy (non-None, non-zero) `price_usd`;
+  the filter guarantees non-None at :235 at runtime. The fix is
+  exactly one line: the :234 guard now reads
+  `if entry_row.price_usd and latest.price_usd:`, mirroring the
+  existing guard idiom; the added conjunct is always true at
+  that point, so runtime behavior is unchanged. Targeted
+  verification before the full re-run: `mypy ingestion` —
+  Success, no issues in 18 source files. Gate re-run from the
+  top follows; its verdict is recorded when it lands.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
