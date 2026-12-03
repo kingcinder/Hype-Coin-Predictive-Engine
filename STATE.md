@@ -560,6 +560,31 @@ or `STATE.md` existed before 2026-09-09.
   Success, no issues in 18 source files. Gate re-run from the
   top follows; its verdict is recorded when it lands.
 
+- **FULL GATE RE-RUN 2 VERDICT — steps 1–6 PASS; step 7
+  (pytest) STOPPED on an environmental disk-full, NOT a test
+  failure; sequence STOPPED per the brief (no push, no
+  deploy).** Log: `~/workspace/event-build/gate-run-3.log`.
+  `ruff check` PASS, `ruff format --check` PASS (486 files),
+  `make typecheck` PASS (214 source files, zero issues — the
+  narrowing fix holds in the full run), broken-imports PASS,
+  declared-deps PASS, lock-sync PASS. Pytest (run with `-x`)
+  progressed past 71% with every executed test passing, then
+  stopped at `tests/test_rescore_compare.py::
+  test_compare_implies_dry_run`: the test died inside a
+  structlog print with `OSError: [Errno 28] No space left on
+  device` — no assertion failed. Proven environmental:
+  `/tmp` is a 512 MB tmpfs and this run's own pytest basetemp
+  (`/tmp/pytest-of-root/pytest-0`, 769 per-test dirs) had
+  filled it to 100%. The debris was this run's alone and has
+  been removed (`/tmp` back to 1%). Remedy, on the parent's
+  authorization: re-run the gate from the top with `TMPDIR`
+  redirected off the tmpfs onto the overlay filesystem (the
+  campaign-standard workaround every stream used), so the
+  basetemp cannot fill the shared 512 MB again. Because
+  pytest ran with `-x`, the suite past the stop point
+  (~29%, incl. the rescore file's remainder) has no verdict
+  yet; nothing about the stop implicates the code.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
