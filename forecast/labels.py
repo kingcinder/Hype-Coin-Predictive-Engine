@@ -854,6 +854,7 @@ LABEL_EVENT_FORWARD_MAX_DRAWDOWN = "event_forward_max_drawdown_pct"
 LABEL_EVENT_COMPLETE = "event_complete"
 LABEL_EVENT_CENSORED = "event_censored"
 LABEL_EVENT_CENSORING_CAUSE = "event_censoring_cause"
+LABEL_EVENT_OBSERVED_SPAN_HOURS = "event_observed_span_hours"
 
 # Censoring causes (validation-spec.md §2.3, verbatim — the same values
 # validation/resolution.py's CensoringCause carries, so the label layer
@@ -953,7 +954,13 @@ def _delete_event_censored(session: Session, *, asset_id: int, ts: datetime) -> 
         select(models.Label).where(
             models.Label.asset_id == asset_id,
             models.Label.ts == ts,
-            models.Label.label_type.in_([LABEL_EVENT_CENSORED, LABEL_EVENT_CENSORING_CAUSE]),
+            models.Label.label_type.in_(
+                [
+                    LABEL_EVENT_CENSORED,
+                    LABEL_EVENT_CENSORING_CAUSE,
+                    LABEL_EVENT_OBSERVED_SPAN_HOURS,
+                ]
+            ),
         )
     ).all()
     for row in rows:
@@ -1042,7 +1049,11 @@ def generate_event_labels(
       ``event_complete="1"``;
     - censored (anything else): ``event_censored="1"`` plus an
       ``event_censoring_cause`` row naming why (S06 taxonomy,
-      validation-spec §2.3 — see :func:`_event_censoring_cause`).
+      validation-spec §2.3 — see :func:`_event_censoring_cause`) and
+      an ``event_observed_span_hours`` row recording the span to the
+      last forward print actually observed (Track B: the span a
+      denominated negative may honestly claim; 0 when no forward
+      print exists).
 
     Peak-time precision: ``event_hours_to_peak`` on an hourly path
     is the argmax print time; the true peak lies somewhere in the
@@ -1240,6 +1251,24 @@ def generate_event_labels(
                 ts=t0_naive,
                 label_type=LABEL_EVENT_CENSORING_CAUSE,
                 label_value=cause,
+                decision_ts=decision_naive,
+                source=source,
+            )
+            # Observed span (Track B): hours from t0 to the LAST forward
+            # print actually observed for this point — the span over
+            # which "no event" was genuinely watched. The event
+            # forecaster mints denominated negatives from this row; a
+            # point whose prints stopped at 2h carries 2.0 here and can
+            # never be read as observed over any longer span.
+            observed_span_hours = (
+                (forward_points[-1][0] - t0_utc).total_seconds() / 3600.0 if forward_points else 0.0
+            )
+            upsert_label(
+                session,
+                asset_id=asset_id,
+                ts=t0_naive,
+                label_type=LABEL_EVENT_OBSERVED_SPAN_HOURS,
+                label_value=f"{observed_span_hours:.6f}",
                 decision_ts=decision_naive,
                 source=source,
             )
