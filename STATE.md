@@ -585,6 +585,46 @@ or `STATE.md` existed before 2026-09-09.
   (~29%, incl. the rescore file's remainder) has no verdict
   yet; nothing about the stop implicates the code.
 
+- **FULL GATE RE-RUN 3 VERDICT — steps 1–6 PASS; step 7
+  (pytest) FAILED on one real test failure; sequence STOPPED
+  per the brief (no push, no deploy).** Log:
+  `~/workspace/event-build/gate-run-4.log`. (The run's first
+  attempt died instantly on `ruff: not found` — the gate needs
+  the campaign venv on PATH; the recorded run used
+  `PATH=~/workspace/hype-venv-tmp/bin`, `VENV=~/workspace/
+  hype-venv-tmp`, and `TMPDIR` redirected to the worktree's
+  `.tmp/gate-tmp` per the authorized remedy — `/tmp` stayed at
+  1% throughout, so the environmental disk-full did not
+  recur.) `ruff check` PASS, `ruff format --check` PASS,
+  `make typecheck` PASS, broken-imports PASS, declared-deps
+  PASS, lock-sync PASS. Pytest (run with `-x`) progressed to
+  ~94% with every executed test passing, then halted on:
+  `tests/test_staleness_guard.py::
+  test_forecast_probability_fresh_is_returned` — the test
+  asserts `FeatureFactory()._forecast_probability(...) ==
+  0.42`; the actual return is `(0.42, '24h')`. The VALUE is
+  correct and correctly denominated; the assertion predates
+  S19's merged interface change, under which
+  `_forecast_probability` returns `(value, denomination)` by
+  design (S19's report states the contract explicitly; the
+  factory publishes exactly one of the two collapse features
+  per row from that tuple). Classification: a stale test
+  expectation against a deliberate, merged signature change —
+  not an environmental failure and not, on its face, a
+  production-code defect. The gates-stage execution owner is
+  NOT authorized to change code (test files included), so the
+  sequence stops here. Files collected after
+  test_staleness_guard.py (~6% of the suite) have no verdict.
+  Remedy, on the parent's authorization: update the test's
+  expectation to the tuple contract (and check the file's
+  sibling `_forecast_probability` assertions for the same
+  staleness), then re-run the full gate from the top. Stages
+  5–7 remain blocked on a fully green gate; Stage 5's
+  inventory stands verified (local main: the seven named
+  modified files + untracked `backup_db.py`; main is an
+  ancestor of `event/integration`, so stash → fast-forward →
+  pop holds).
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
