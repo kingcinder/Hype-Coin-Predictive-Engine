@@ -127,6 +127,98 @@ def test_hazard_model_estimates_time_to_collapse() -> None:
     assert len(fit.curve) == FORWARD_HOURS + 1
 
 
+EVENT_CAP_HOURS = 72
+
+
+def _event_engine(cap_hours: int = EVENT_CAP_HOURS) -> ForecastEngine:
+    engine = ForecastEngine()
+    engine.settings = engine.settings.model_copy(update={"forecast_event_cap_hours": cap_hours})
+    return engine
+
+
+def test_event_cap_hazard_fits_use_event_times_beyond_legacy_window(session) -> None:
+    """S08: the hazard fits are parameterized by the event cap (1008h in
+    production; 72h here), not by the retired 24h forward window. A peak at
+    hour 30 and a trough at hour 41 — both invisible inside 24h — must be
+    measured at their true times, censored samples must be censored at the
+    cap, and the survival curves must span cap + 1 bins."""
+    peak_prices = [1.0] * 73
+    peak_prices[30] = 3.0
+    crash_prices = [1.0] * 41 + [0.2] * 32
+    peak = _seed_arc(session, symbol="EVPEAK", prices=peak_prices)
+    crash = _seed_arc(session, symbol="EVCRASH", prices=crash_prices)
+    flat = _seed_arc(session, symbol="EVFLAT", prices=[1.0] * 73)
+    session.commit()
+
+    engine = _event_engine()
+    samples = [
+        Sample(asset_id=peak.id, ts=T0, features={}, y_ignition=1, y_collapse=0),
+        Sample(asset_id=crash.id, ts=T0, features={}, y_ignition=0, y_collapse=1),
+        Sample(asset_id=flat.id, ts=T0, features={}, y_ignition=0, y_collapse=0),
+    ]
+
+    assert engine._peak_hours(session, peak.id, T0) == 30.0
+    assert engine._trough_hours(session, crash.id, T0) == 41.0
+
+    peak_fit = engine._fit_peak_hazard(session, samples)
+    assert peak_fit.event_count == 1
+    assert peak_fit.at_risk_count == 3
+    assert len(peak_fit.curve) == EVENT_CAP_HOURS + 1
+    # 1 event in 3 at risk at hour 30: survival 1.0 through hour 29, then 2/3.
+    assert peak_fit.mean_time_to_peak == pytest.approx(58.167, abs=0.01)
+
+    collapse_fit = engine._fit_hazard(session, samples)
+    assert collapse_fit.event_count == 1
+    assert collapse_fit.at_risk_count == 3
+    assert len(collapse_fit.curve) == EVENT_CAP_HOURS + 1
+    # 1 event in 3 at risk at hour 41: survival 1.0 through hour 40, then 2/3.
+    assert collapse_fit.mean_time_to_collapse == pytest.approx(61.833, abs=0.01)
+
+
+def test_event_cap_phase_conditioned_peak_hazards_preserved(session) -> None:
+    """S08: phase-conditioned fits survive the re-parameterization — each
+    lifecycle-phase bucket gets its own cap-length curve, with the fast
+    phase's mean time-to-peak far below the slow phase's."""
+    fast_prices = [1.0, 1.0, 3.0] + [1.2] * 70
+    slow_prices = [1.0] * 60 + [3.0] + [1.2] * 12
+    fast = _seed_arc(session, symbol="EVFAST", prices=fast_prices)
+    slow = _seed_arc(session, symbol="EVSLOW", prices=slow_prices)
+    session.commit()
+
+    engine = _event_engine()
+    samples = [
+        Sample(
+            asset_id=fast.id,
+            ts=T0,
+            features={"lifecycle_phase": 1.0},
+            y_ignition=1,
+            y_collapse=0,
+        ),
+        Sample(
+            asset_id=slow.id,
+            ts=T0,
+            features={"lifecycle_phase": 0.0},
+            y_ignition=1,
+            y_collapse=0,
+        ),
+    ]
+
+    fits = engine._fit_phase_peak_hazards(session, samples)
+    assert set(fits) == {"ignition", "seeding"}
+    for fit in fits.values():
+        assert fit.event_count == 1
+        assert len(fit.curve) == EVENT_CAP_HOURS + 1
+    # Single-sample buckets: the sole event fires at its true hour, so the
+    # mean is hour - 0.5 under the discrete-survival mean formula.
+    assert fits["ignition"].mean_time_to_peak == pytest.approx(1.5)
+    assert fits["seeding"].mean_time_to_peak == pytest.approx(59.5)
+
+    collapse_fits = engine._fit_phase_hazards(session, samples)
+    assert set(collapse_fits) == {"ignition", "seeding"}
+    for fit in collapse_fits.values():
+        assert len(fit.curve) == 0 or len(fit.curve) == EVENT_CAP_HOURS + 1
+
+
 def test_forecast_engine_trains_and_predicts_collapse(session) -> None:
     # 97 hourly feature/label points: the honest 24h purge keeps only test rows
     # at ts >= train[-1].ts + 24h, which needs a history spanning ~80h. Two
