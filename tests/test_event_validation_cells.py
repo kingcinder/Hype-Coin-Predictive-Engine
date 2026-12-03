@@ -90,14 +90,8 @@ def _calibrated_groups(
             if is_event:
                 frac = ev_idx / max(1, total_events - 1)
                 priority = 0.55 + 0.45 * frac if priority_split else 0.5
-                act_hours = (
-                    0.75 * (1200.0**frac) if event_hours else None
-                )
-                exp_hours = (
-                    act_hours * (1.0 + 0.25 * math.sin(ev_idx * 1.7))
-                    if act_hours
-                    else None
-                )
+                act_hours = 0.75 * (1200.0**frac) if event_hours else None
+                exp_hours = act_hours * (1.0 + 0.25 * math.sin(ev_idx * 1.7)) if act_hours else None
                 act_gain = 1.2 + 2.8 * frac
                 exp_gain = act_gain * (1.0 + gain_error * math.sin(ev_idx * 2.3))
                 ev_idx += 1
@@ -193,9 +187,7 @@ def test_f1_clears_on_strong_ranking() -> None:
 
 
 def test_f1_fails_on_anti_ranking() -> None:
-    rows = _calibrated_groups(
-        [(60, 0.2, 24), (50, 0.5, 25), (60, 0.8, 26)], priority_split=False
-    )
+    rows = _calibrated_groups([(60, 0.2, 24), (50, 0.5, 25), (60, 0.8, 26)], priority_split=False)
     # Invert the ranking: non-events get the top priorities.
     for r in rows:
         r.research_priority = 1.0 if r.resolution == RESOLVED_NO_EVENT else 0.0
@@ -230,9 +222,7 @@ def test_f1_paired_contradiction_blocks_clearing() -> None:
             )
         )
         v1_rows[-1].decision_ts = r.decision_ts
-    result = grade_event_model(
-        event_rows, _clearing_exit_rows(), paired_v1_rows=v1_rows
-    )
+    result = grade_event_model(event_rows, _clearing_exit_rows(), paired_v1_rows=v1_rows)
     bar = _bars(result)["F1"]
     assert bar.status == "failed"
     assert "PAIRED CONTRADICTION" in bar.note
@@ -250,9 +240,7 @@ def test_f2_clears_when_lift_beats_volume() -> None:
 
 
 def test_f2_fails_when_ranking_ties_volume() -> None:
-    rows = _calibrated_groups(
-        [(60, 0.2, 24), (50, 0.5, 25), (60, 0.8, 26)], priority_split=False
-    )
+    rows = _calibrated_groups([(60, 0.2, 24), (50, 0.5, 25), (60, 0.8, 26)], priority_split=False)
     # Priority IS volume, and hits are spread evenly across ranks:
     # interleave events and non-events along the ranking.
     ordered = sorted(rows, key=lambda r: r.asset_id)
@@ -395,9 +383,7 @@ def test_f6_fails_on_worse_policy() -> None:
 
 
 def test_f6_not_yet_below_denominator() -> None:
-    bar = _bars(grade_event_model(_clearing_entry_rows(), _clearing_exit_rows(60)))[
-        "F6"
-    ]
+    bar = _bars(grade_event_model(_clearing_entry_rows(), _clearing_exit_rows(60)))["F6"]
     assert bar.status == "not_yet_falsifiable"
     assert "60" in bar.shortfall and "100" in bar.shortfall
 
@@ -472,9 +458,7 @@ def test_leakage_rows_leave_every_denominator() -> None:
 
 def test_exit_censored_no_aftermath_counted_not_graded() -> None:
     episodes = _clearing_exit_rows(100)
-    aftermath_missing = [
-        _exit_row(7000 + i, policy=1.9, ladder=1.0, hold=None) for i in range(30)
-    ]
+    aftermath_missing = [_exit_row(7000 + i, policy=1.9, ladder=1.0, hold=None) for i in range(30)]
     cells, summary = evaluate_event_exit(episodes + aftermath_missing)
     median_cf = next(c for c in cells if c.metric == "median_captured_fraction")
     assert median_cf.n == 100

@@ -22,55 +22,101 @@ def _asset(session, suffix: str, points: list[tuple[float, float, float]]):
     """points: (hours_before_BASE, price, volume). Returns (asset, pair)."""
     chain, source = seed_reference(session)
     asset = upsert_asset(
-        session, chain_id=chain.id, address=f"Tok{suffix}",
-        symbol=f"T{suffix}", name=None, first_seen_at=BASE - timedelta(days=1),
+        session,
+        chain_id=chain.id,
+        address=f"Tok{suffix}",
+        symbol=f"T{suffix}",
+        name=None,
+        first_seen_at=BASE - timedelta(days=1),
     )
     quote = upsert_asset(
-        session, chain_id=chain.id, address="USDCq", symbol="USDC",
-        name=None, first_seen_at=BASE - timedelta(days=365),
+        session,
+        chain_id=chain.id,
+        address="USDCq",
+        symbol="USDC",
+        name=None,
+        first_seen_at=BASE - timedelta(days=365),
     )
     _pool, pair = upsert_pool_and_pair(
-        session, chain_id=chain.id, dex_id="raydium", pair_address=f"Pair{suffix}",
-        base_asset_id=asset.id, quote_asset_id=quote.id,
+        session,
+        chain_id=chain.id,
+        dex_id="raydium",
+        pair_address=f"Pair{suffix}",
+        base_asset_id=asset.id,
+        quote_asset_id=quote.id,
         created_at_source=BASE - timedelta(days=1),
     )
     for hours_ago, price, vol in points:
         ts = BASE - timedelta(hours=hours_ago)
         insert_market_snapshot_once(
-            session, pair_id=pair.id, source_id=source.id, ts=ts, observed_at=ts,
-            price_usd=price, volume_usd=vol, buys=10, sells=5, trades=15,
+            session,
+            pair_id=pair.id,
+            source_id=source.id,
+            ts=ts,
+            observed_at=ts,
+            price_usd=price,
+            volume_usd=vol,
+            buys=10,
+            sells=5,
+            trades=15,
         )
     session.commit()
     return asset, pair
 
 
 def _score(session, asset_id: int, priority: float, *, ts: datetime = BASE):
-    session.add(models.Score(
-        asset_id=asset_id, decision_ts=ts, observed_at=ts, hype=1, ethos=1, risk=1,
-        liquidity_access=1, manipulation=1, confidence=1, uncertainty=1, catalyst=1,
-        exit_risk=1, research_priority=priority, risk_band="GREEN",
-        confidence_source="fallback", model_version="mvp-rules-v1",
-    ))
+    session.add(
+        models.Score(
+            asset_id=asset_id,
+            decision_ts=ts,
+            observed_at=ts,
+            hype=1,
+            ethos=1,
+            risk=1,
+            liquidity_access=1,
+            manipulation=1,
+            confidence=1,
+            uncertainty=1,
+            catalyst=1,
+            exit_risk=1,
+            research_priority=priority,
+            risk_band="GREEN",
+            confidence_source="fallback",
+            model_version="mvp-rules-v1",
+        )
+    )
     session.commit()
 
 
 def _forecast(session, asset_id: int, *, p_event=None, p_ignition=0.1, ts: datetime = BASE):
-    session.add(models.Forecast(
-        asset_id=asset_id, decision_ts=ts, observed_at=ts,
-        p_ignition_24h=p_ignition, p_collapse_24h=0.1, p_event=p_event,
-        model_version="gbm-hist-v2-event" if p_event is not None else "gbm-hist-v1",
-    ))
+    session.add(
+        models.Forecast(
+            asset_id=asset_id,
+            decision_ts=ts,
+            observed_at=ts,
+            p_ignition_24h=p_ignition,
+            p_collapse_24h=0.1,
+            p_event=p_event,
+            model_version="gbm-hist-v2-event" if p_event is not None else "gbm-hist-v1",
+        )
+    )
     session.commit()
 
 
 def _payload(suffix: str, price: float = 1.20):
-    return [{
-        "chainId": "solana", "dexId": "raydium", "pairAddress": f"Pair{suffix}",
-        "baseToken": {"address": f"Tok{suffix}", "symbol": f"T{suffix}"},
-        "quoteToken": {"address": "USDCq", "symbol": "USDC"},
-        "priceUsd": str(price), "volume": {"h1": 5000},
-        "liquidity": {"usd": 100000}, "txns": {"h1": {"buys": 12, "sells": 3}},
-    }]
+    return [
+        {
+            "chainId": "solana",
+            "dexId": "raydium",
+            "pairAddress": f"Pair{suffix}",
+            "baseToken": {"address": f"Tok{suffix}", "symbol": f"T{suffix}"},
+            "quoteToken": {"address": "USDCq", "symbol": "USDC"},
+            "priceUsd": str(price),
+            "volume": {"h1": 5000},
+            "liquidity": {"usd": 100000},
+            "txns": {"h1": {"buys": 12, "sells": 3}},
+        }
+    ]
 
 
 def _lane(session, fetcher=None, **overrides):
@@ -91,10 +137,17 @@ def test_promotion_on_gain(session):
 
 def test_promotion_on_phase(session):
     asset, _ = _asset(session, "P", FLAT)
-    session.add(models.LifecycleEvent(
-        asset_id=asset.id, phase="parabolic", event_type="phase_transition",
-        ts=BASE, observed_at=BASE, confidence=0.5, details={},
-    ))
+    session.add(
+        models.LifecycleEvent(
+            asset_id=asset.id,
+            phase="parabolic",
+            event_type="phase_transition",
+            ts=BASE,
+            observed_at=BASE,
+            confidence=0.5,
+            details={},
+        )
+    )
     session.commit()
     lane = _lane(session)
     lane.run_pass(session, now=BASE)
@@ -160,11 +213,16 @@ def test_demotion_on_event_resolution(session):
     lane = _lane(session)
     lane.run_pass(session, now=BASE)
     assert asset.id in lane.registry
-    session.add(models.Label(
-        asset_id=asset.id, ts=BASE + timedelta(hours=1),
-        observed_at=BASE + timedelta(hours=1), label_type="event_complete",
-        label_value="1", label_source="event-labels:test",
-    ))
+    session.add(
+        models.Label(
+            asset_id=asset.id,
+            ts=BASE + timedelta(hours=1),
+            observed_at=BASE + timedelta(hours=1),
+            label_type="event_complete",
+            label_value="1",
+            label_source="event-labels:test",
+        )
+    )
     session.commit()
     lane.run_pass(session, now=BASE + timedelta(hours=2))
     assert asset.id not in lane.registry
@@ -182,15 +240,19 @@ def test_poll_inserts_minute_snapshots_only_for_promoted(session):
     lane = _lane(session, fetcher)
     poll_time = BASE + timedelta(minutes=5, seconds=30)
     lane.run_pass(session, now=poll_time)
-    rows_p = session.scalars(select(models.MarketSnapshot).where(
-        models.MarketSnapshot.pair_id == pair_p.id,
-        models.MarketSnapshot.ts == BASE + timedelta(minutes=5),
-    )).all()
+    rows_p = session.scalars(
+        select(models.MarketSnapshot).where(
+            models.MarketSnapshot.pair_id == pair_p.id,
+            models.MarketSnapshot.ts == BASE + timedelta(minutes=5),
+        )
+    ).all()
     assert len(rows_p) == 1 and rows_p[0].price_usd == pytest.approx(1.20)
-    rows_o = session.scalars(select(models.MarketSnapshot).where(
-        models.MarketSnapshot.pair_id == pair_o.id,
-        models.MarketSnapshot.ts > BASE,
-    )).all()
+    rows_o = session.scalars(
+        select(models.MarketSnapshot).where(
+            models.MarketSnapshot.pair_id == pair_o.id,
+            models.MarketSnapshot.ts > BASE,
+        )
+    ).all()
     assert rows_o == []
     assert "TokM2" not in calls
 
@@ -211,10 +273,12 @@ def test_backfill_with_fake_candle_client(session):
     lane = FastLane(Settings(), pair_fetcher=lambda c, a: [], candle_fetcher=candles)
     lane.run_pass(session, now=BASE)
     assert lane.registry[asset.id].backfill_status == "backfilled"
-    row = session.scalar(select(models.MarketSnapshot).where(
-        models.MarketSnapshot.pair_id == pair.id,
-        models.MarketSnapshot.ts == BASE - timedelta(minutes=30),
-    ))
+    row = session.scalar(
+        select(models.MarketSnapshot).where(
+            models.MarketSnapshot.pair_id == pair.id,
+            models.MarketSnapshot.ts == BASE - timedelta(minutes=30),
+        )
+    )
     assert row is not None and row.observed_at.replace(tzinfo=UTC) == BASE
 
 
@@ -233,8 +297,9 @@ def test_429_blocks_promotions_and_backs_off(session):
     assert lane.promotions_blocked is True
     assert lane.backoff_factor >= 2.0
     assert res["promotions_blocked"] is True
-    health = session.scalar(select(models.SystemHealth).where(
-        models.SystemHealth.component == "fast_lane"))
+    health = session.scalar(
+        select(models.SystemHealth).where(models.SystemHealth.component == "fast_lane")
+    )
     assert health is not None and health.state == "yellow"
     # Next pass in cooldown: no new promotions attempted.
     a2, _ = _asset(session, "X2", [(1, 1.0, 100), (0, 1.15, 100)])

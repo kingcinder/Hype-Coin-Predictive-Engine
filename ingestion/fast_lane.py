@@ -15,6 +15,7 @@ in docs section 7). Rebuilt from triggers on the first pass after a
 restart; demotion timers restart with the process, which is conservative
 (an asset simply stays promoted up to one extra quiet window).
 """
+
 from __future__ import annotations
 
 import statistics
@@ -100,9 +101,7 @@ class FastLane:
         finally:
             client.close()
 
-    def backfill_trailing_hour(
-        self, session: Session, asset_id: int, *, now: datetime
-    ) -> str:
+    def backfill_trailing_hour(self, session: Session, asset_id: int, *, now: datetime) -> str:
         """Attempt a 60-min / 1-min candle backfill; record the outcome.
 
         The repo's DexScreener client exposes no candle/OHLCV method
@@ -141,9 +140,7 @@ class FastLane:
             if entry is not None:
                 entry.backfill_status = "unavailable"
             return "unavailable"
-        source = session.scalar(
-            select(models.Source).where(models.Source.name == "dexscreener")
-        )
+        source = session.scalar(select(models.Source).where(models.Source.name == "dexscreener"))
         inserted = 0
         if source is not None:
             pair_ids = self._pair_ids(session, asset_id)
@@ -173,9 +170,7 @@ class FastLane:
     # ------------------------------------------------------------- helpers
     def _pair_ids(self, session: Session, asset_id: int) -> list[int]:
         return list(
-            session.scalars(
-                select(models.Pair.id).where(models.Pair.base_asset_id == asset_id)
-            )
+            session.scalars(select(models.Pair.id).where(models.Pair.base_asset_id == asset_id))
         )
 
     def _series(self, session: Session, asset_id: int) -> list[models.MarketSnapshot]:
@@ -366,9 +361,7 @@ class FastLane:
         if asset is None:
             return 0
         chain = session.get(models.Chain, asset.chain_id)
-        source = session.scalar(
-            select(models.Source).where(models.Source.name == "dexscreener")
-        )
+        source = session.scalar(select(models.Source).where(models.Source.name == "dexscreener"))
         if chain is None or source is None:
             return 0
         payloads = self._fetch_pairs(chain.slug, asset.address)
@@ -419,8 +412,12 @@ class FastLane:
         s = self.settings
         now = ensure_utc(now or utc_now())
         result: dict[str, Any] = {
-            "promoted": 0, "demoted": 0, "polled": 0, "snapshots": 0,
-            "promoted_assets": [], "backoff_factor": self.backoff_factor,
+            "promoted": 0,
+            "demoted": 0,
+            "polled": 0,
+            "snapshots": 0,
+            "promoted_assets": [],
+            "backoff_factor": self.backoff_factor,
             "promotions_blocked": self.promotions_blocked,
         }
         if not s.fast_lane_enabled:
@@ -476,17 +473,20 @@ class FastLane:
                     continue
                 if len(self.registry) >= s.fast_lane_max_assets:
                     # Displacement: only if the candidate outranks the lowest.
-                    lowest_id, lowest = min(
-                        self.registry.items(), key=lambda kv: kv[1].rank
-                    )
+                    lowest_id, lowest = min(self.registry.items(), key=lambda kv: kv[1].rank)
                     if rank > lowest.rank:
                         del self.registry[lowest_id]
                         result["demoted"] += 1
                     else:
                         continue
                 entry = LaneEntry(
-                    asset_id=aid, promoted_at=now, last_trigger_at=now,
-                    quiet_since=now, next_due=now, triggers=trig, rank=rank,
+                    asset_id=aid,
+                    promoted_at=now,
+                    last_trigger_at=now,
+                    quiet_since=now,
+                    next_due=now,
+                    triggers=trig,
+                    rank=rank,
                 )
                 self.registry[aid] = entry
                 result["promoted"] += 1

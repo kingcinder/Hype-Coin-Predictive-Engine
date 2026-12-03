@@ -84,9 +84,7 @@ def test_recovery_without_new_peak_negates_fall_later_fall_confirms_same_peak():
     # peak. The 55% fall is negated; a later fall to 3 at +5h with no
     # recovery inside 4h confirms the ORIGINAL peak.
     result = event_peak_confirmed(
-        _points(
-            [(0, 1.0), (1, 10.0), (2, 4.5), (3, 9.0), (5, 3.0), (6, 3.0), (11, 3.0)]
-        ),
+        _points([(0, 1.0), (1, 10.0), (2, 4.5), (3, 9.0), (5, 3.0), (6, 3.0), (11, 3.0)]),
         settings=SETTINGS,
     )
     assert result == (_at(1), 10.0)
@@ -153,9 +151,7 @@ def test_multiple_peaks_confirms_at_the_higher_peak():
     # to 12 at +3h, then a crash to 4 that never recovers to within
     # 20% of 12 (9.6). The confirmed peak is the higher one.
     result = event_peak_confirmed(
-        _points(
-            [(0, 1.0), (1, 5.0), (2, 4.5), (3, 12.0), (4, 4.0), (5, 4.0), (10, 4.0)]
-        ),
+        _points([(0, 1.0), (1, 5.0), (2, 4.5), (3, 12.0), (4, 4.0), (5, 4.0), (10, 4.0)]),
         settings=SETTINGS,
     )
     assert result == (_at(3), 12.0)

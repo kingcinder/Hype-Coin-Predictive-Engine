@@ -113,9 +113,7 @@ def test_no_events_returns_none_mean_with_censoring_recorded() -> None:
 
 
 def test_event_and_censoring_times_clamp_to_cap() -> None:
-    fit = DiscreteHazardModel(cap_hours=CAP).fit(
-        times_hours=[5000.0, 2000.0], events=[True, False]
-    )
+    fit = DiscreteHazardModel(cap_hours=CAP).fit(times_hours=[5000.0, 2000.0], events=[True, False])
     # The beyond-cap event lands in the final bin; survival reaches 0.5
     # (the censored subject never events) and no further.
     assert fit.event_count == 1

@@ -124,9 +124,7 @@ def _sharp_peak_points(step_minutes: float, steps_after_fall: int) -> list[tuple
         (2 * step_minutes, 1.5),
         (3 * step_minutes, 0.7),
     ]
-    points += [
-        ((3 + i) * step_minutes, 0.7) for i in range(1, steps_after_fall + 1)
-    ]
+    points += [((3 + i) * step_minutes, 0.7) for i in range(1, steps_after_fall + 1)]
     return points
 
 

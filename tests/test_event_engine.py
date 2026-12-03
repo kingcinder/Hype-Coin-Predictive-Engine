@@ -88,9 +88,7 @@ def _completed_point(
     if occurred:
         _label(session, asset, ts, "event_hours_to_peak", f"{hours_to_peak:.6f}")
         _label(session, asset, ts, "event_peak_gain_pct", f"{peak_gain_pct:.6f}")
-        _label(
-            session, asset, ts, "event_hours_to_trough", f"{hours_to_peak + 6.0:.6f}"
-        )
+        _label(session, asset, ts, "event_hours_to_trough", f"{hours_to_peak + 6.0:.6f}")
     _label(
         session,
         asset,
@@ -243,14 +241,10 @@ def test_event_forecast_rows_schema(session) -> None:
     assert "event.precision_at_10" in metrics
     assert "event.hours_to_peak_mae_hours" in metrics
     assert "event.peak_gain_mae" in metrics
-    run_versions = {
-        run.model_version for run in session.scalars(select(models.BacktestRun)).all()
-    }
+    run_versions = {run.model_version for run in session.scalars(select(models.BacktestRun)).all()}
     assert EVENT_VERSION in run_versions
     health = session.scalars(
-        select(models.SystemHealth).where(
-            models.SystemHealth.component == "forecast_event"
-        )
+        select(models.SystemHealth).where(models.SystemHealth.component == "forecast_event")
     ).all()
     assert health and health[-1].state == "ok"
 
@@ -273,8 +267,6 @@ def test_insufficient_data_gate_writes_no_forecasts(session) -> None:
     ).all()
     assert rows == []
     health = session.scalars(
-        select(models.SystemHealth).where(
-            models.SystemHealth.component == "forecast_event"
-        )
+        select(models.SystemHealth).where(models.SystemHealth.component == "forecast_event")
     ).all()
     assert health and health[-1].state == "yellow"

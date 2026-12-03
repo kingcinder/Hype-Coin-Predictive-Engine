@@ -132,9 +132,7 @@ class DiscreteHazardModel:
         self.cap_hours = horizon
         if bin_edges is not None:
             edges = tuple(float(e) for e in bin_edges)
-            if len(edges) < 2 or edges[0] != 0.0 or any(
-                b <= a for a, b in zip(edges, edges[1:])
-            ):
+            if len(edges) < 2 or edges[0] != 0.0 or any(b <= a for a, b in zip(edges, edges[1:])):
                 raise ValueError("bin_edges must start at 0 and be strictly increasing")
             if edges[-1] < horizon:
                 edges = (*edges, horizon)

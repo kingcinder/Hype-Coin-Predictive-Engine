@@ -61,9 +61,7 @@ CENSORED_COUNT = 2
 
 
 def _cell(cells: list[MetricCell], metric: str) -> MetricCell:
-    return next(
-        c for c in cells if c.output == "event_forecast" and c.metric == metric
-    )
+    return next(c for c in cells if c.output == "event_forecast" and c.metric == metric)
 
 
 def _seed_label(session, asset_id: int, ts: datetime, label_type: str, value: str) -> None:
@@ -136,17 +134,13 @@ def _seed_event_population(session) -> int:
         (1.0, 12.0, 0.8, -0.3, 0.8, 0.8),
         (2.0, 20.0, 1.2, -0.5, 0.7, 1.0),
     ]
-    for idx, (offset, hours, gain, drawdown, p_event, exp_gain) in enumerate(
-        completed_events
-    ):
+    for idx, (offset, hours, gain, drawdown, p_event, exp_gain) in enumerate(completed_events):
         ts = T0 + timedelta(hours=offset)
         _seed_label(session, asset.id, ts, "event_occurred", "1")
         _seed_label(session, asset.id, ts, "event_complete", "1")
         _seed_label(session, asset.id, ts, "event_hours_to_peak", f"{hours:.6f}")
         _seed_label(session, asset.id, ts, "event_peak_gain_pct", f"{gain:.6f}")
-        _seed_label(
-            session, asset.id, ts, "event_post_peak_drawdown_pct", f"{drawdown:.6f}"
-        )
+        _seed_label(session, asset.id, ts, "event_post_peak_drawdown_pct", f"{drawdown:.6f}")
         _seed_forecast(
             session,
             asset.id,

@@ -193,9 +193,7 @@ def test_hourly_only_fixture1_event_completes_but_peak_is_interval_censored(sess
     # Pinned hourly argmax: the highest hourly forward print is t=1h
     # (~2.5593 on the post-plateau decline), so hours_to_peak is 1h —
     # the hourly print time, NOT fixture 1's true 0.75h peak.
-    hours_to_peak = float(
-        _label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK)
-    )
+    hours_to_peak = float(_label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK))
     assert hours_to_peak == pytest.approx(1.0, abs=1e-6)
 
     # The peak print is the first forward row: bracket spans
@@ -203,10 +201,7 @@ def test_hourly_only_fixture1_event_completes_but_peak_is_interval_censored(sess
     bracket = float(_label_value(session, asset.id, T0, LABEL_EVENT_PEAK_BRACKET))
     assert bracket >= 1.0
     assert bracket == pytest.approx(2.0, abs=1e-6)
-    assert (
-        _label_value(session, asset.id, T0, LABEL_EVENT_PEAK_INTERVAL_CENSORED)
-        == "1"
-    )
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_PEAK_INTERVAL_CENSORED) == "1"
 
 
 # --------------------------------------------------------------------- (2)
@@ -220,9 +215,7 @@ def test_fast_lane_density_fixture1_peak_is_minute_accurate(session):
 
     # Fixture-1 canonical values (fixtures.md §4): peak 2.6000 at
     # 0.7500h, max gain 1.600000 — resolved within one 5-minute step.
-    hours_to_peak = float(
-        _label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK)
-    )
+    hours_to_peak = float(_label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK))
     assert hours_to_peak == pytest.approx(0.75, abs=5.0 / 60.0)
     peak_gain = float(_label_value(session, asset.id, T0, LABEL_EVENT_PEAK_GAIN))
     assert peak_gain == pytest.approx(1.600000, abs=1e-6)
@@ -231,10 +224,7 @@ def test_fast_lane_density_fixture1_peak_is_minute_accurate(session):
     bracket = float(_label_value(session, asset.id, T0, LABEL_EVENT_PEAK_BRACKET))
     assert bracket < 1.0
     assert bracket == pytest.approx(10.0 / 60.0, abs=1e-6)
-    assert (
-        _label_value(session, asset.id, T0, LABEL_EVENT_PEAK_INTERVAL_CENSORED)
-        == "0"
-    )
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_PEAK_INTERVAL_CENSORED) == "0"
 
 
 # --------------------------------------------------------------------- (3)
@@ -249,17 +239,12 @@ def test_mixed_hourly_history_then_promoted_peak_is_minute_accurate(session):
     assert _label_value(session, asset.id, T0, LABEL_EVENT_COMPLETE) == "1"
 
     # Despite the hourly history, the peak is minute-accurate.
-    hours_to_peak = float(
-        _label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK)
-    )
+    hours_to_peak = float(_label_value(session, asset.id, T0, LABEL_EVENT_HOURS_TO_PEAK))
     assert hours_to_peak == pytest.approx(0.75, abs=5.0 / 60.0)
     bracket = float(_label_value(session, asset.id, T0, LABEL_EVENT_PEAK_BRACKET))
     assert bracket < 1.0
     assert bracket == pytest.approx(10.0 / 60.0, abs=1e-6)
-    assert (
-        _label_value(session, asset.id, T0, LABEL_EVENT_PEAK_INTERVAL_CENSORED)
-        == "0"
-    )
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_PEAK_INTERVAL_CENSORED) == "0"
 
 
 # --------------------------------------------------------------------- (4)

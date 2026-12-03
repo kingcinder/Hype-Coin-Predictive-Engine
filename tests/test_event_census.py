@@ -131,8 +131,7 @@ def test_event_census_full_db(tmp_path: Path) -> None:
     assert "event_decision_points: 7" in out
     # (4) health: latest 3 per component, other components excluded
     assert (
-        "health: component=forecast ts=2026-12-02 04:00:00 state=ok "
-        "error_count=0 message=latest"
+        "health: component=forecast ts=2026-12-02 04:00:00 state=ok error_count=0 message=latest"
     ) in out
     assert "health: component=forecast ts=2026-12-02 02:00:00" in out
     assert "2026-12-02 01:00:00" not in out  # 4th-oldest forecast row is cut

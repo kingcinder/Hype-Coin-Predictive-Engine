@@ -304,9 +304,7 @@ def _entry_summary(rows: list[EventEntryRow]) -> EventBlockSummary:
     )
 
 
-def _apply_censoring_guard(
-    cells: list[MetricCell], summary: EventBlockSummary
-) -> list[MetricCell]:
+def _apply_censoring_guard(cells: list[MetricCell], summary: EventBlockSummary) -> list[MetricCell]:
     """§2.4.3: censored share > 50% withholds every verdict in the block.
 
     Values and CIs stay printed (descriptive statistics are still
@@ -325,9 +323,7 @@ def _apply_censoring_guard(
     return cells
 
 
-def _ranked(
-    rows: list[EventEntryRow], key: str
-) -> list[EventEntryRow]:
+def _ranked(rows: list[EventEntryRow], key: str) -> list[EventEntryRow]:
     """Stable descending rank by a forecast field (None excluded)."""
     pairs = [(getattr(r, key), r) for r in rows if getattr(r, key) is not None]
     pairs.sort(key=lambda pair: pair[0], reverse=True)
@@ -335,9 +331,7 @@ def _ranked(
 
 
 def _hits(rows: list[EventEntryRow]) -> np.ndarray:
-    return np.array(
-        [1.0 if r.resolution == RESOLVED_EVENT else 0.0 for r in rows], dtype=float
-    )
+    return np.array([1.0 if r.resolution == RESOLVED_EVENT else 0.0 for r in rows], dtype=float)
 
 
 def _gain_lift(priorities: np.ndarray, hits: np.ndarray) -> float:
@@ -464,9 +458,7 @@ def _comparable_pairs(times: np.ndarray, events: np.ndarray) -> int:
     return pairs
 
 
-def _gain_decile_bins(
-    pred: np.ndarray, actual: np.ndarray
-) -> list[dict[str, float]]:
+def _gain_decile_bins(pred: np.ndarray, actual: np.ndarray) -> list[dict[str, float]]:
     """Deciles of predicted gain, small bins merged toward the centre (§3.4).
 
     Merge rule: the smallest sub-floor bin merges with its SMALLER
@@ -478,9 +470,7 @@ def _gain_decile_bins(
     if len(pred) == 0:
         return []
     order = np.argsort(pred, kind="stable")
-    groups: list[list[int]] = [
-        list(g) for g in np.array_split(order, 10) if len(g) > 0
-    ]
+    groups: list[list[int]] = [list(g) for g in np.array_split(order, 10) if len(g) > 0]
     while len(groups) > 1 and any(len(g) < GAIN_BIN_MIN_N for g in groups):
         idx = min(range(len(groups)), key=lambda i: len(groups[i]))
         if len(groups[idx]) >= GAIN_BIN_MIN_N:
@@ -544,9 +534,7 @@ def _entry_core(rows: list[EventEntryRow]) -> _EntryCore:
         if len(both) >= REPORT_FLOOR:
             by_volume = _ranked(both, "volume_rank_value")
             vh = _hits(by_volume)
-            core.volume_precision_at_20 = float(
-                vh[: min(ENTRY_PRECISION_K, len(vh))].mean()
-            )
+            core.volume_precision_at_20 = float(vh[: min(ENTRY_PRECISION_K, len(vh))].mean())
 
     # --- p_event calibration (resolved rows with a probability) ---
     prob_rows = [r for r in resolved if r.p_event is not None]
@@ -559,11 +547,7 @@ def _entry_core(rows: list[EventEntryRow]) -> _EntryCore:
             core.brier,
             WilsonCI(*bootstrap_rows_ci(probs, labels, brier_score)),
             brier_base_rate(b),
-            WilsonCI(
-                *bootstrap_rows_ci(
-                    np.full(len(labels), b), labels, brier_score
-                )
-            ),
+            WilsonCI(*bootstrap_rows_ci(np.full(len(labels), b), labels, brier_score)),
             higher_is_better=False,
             n=len(prob_rows),
             min_samples=VERDICT_FLOOR,
@@ -584,9 +568,7 @@ def _entry_core(rows: list[EventEntryRow]) -> _EntryCore:
     ]
     if timing_rows:
         actual = np.array([r.actual_hours_to_peak for r in timing_rows], dtype=float)
-        predicted = np.array(
-            [r.expected_hours_to_peak for r in timing_rows], dtype=float
-        )
+        predicted = np.array([r.expected_hours_to_peak for r in timing_rows], dtype=float)
         core.timing_actual, core.timing_predicted = actual, predicted
         abs_log2 = np.abs(np.log2(actual / predicted))
         core.median_abs_log2 = float(np.median(abs_log2))
@@ -643,9 +625,7 @@ def _entry_core(rows: list[EventEntryRow]) -> _EntryCore:
         core.gain_pred, core.gain_actual = pred, act
         core.mean_signed_rel_error = float(np.mean((pred - act) / act))
         var = float(np.var(pred))
-        core.gain_slope = (
-            float(np.cov(pred, act, ddof=0)[0, 1] / var) if var > 0 else float("nan")
-        )
+        core.gain_slope = float(np.cov(pred, act, ddof=0)[0, 1] / var) if var > 0 else float("nan")
         core.gain_bins = _gain_decile_bins(pred, act)
     return core
 
@@ -667,9 +647,7 @@ def evaluate_event_entry(
     return _apply_censoring_guard(cells, core.summary), core.summary
 
 
-def _entry_cells_from_core(
-    core: _EntryCore, *, regime: str = "unclassified"
-) -> list[MetricCell]:
+def _entry_cells_from_core(core: _EntryCore, *, regime: str = "unclassified") -> list[MetricCell]:
     """§3 cells from a precomputed entry core (no guard applied)."""
     resolved = core.resolved
     cells: list[MetricCell] = []
@@ -869,9 +847,7 @@ def _entry_cells_from_core(
                 ),
             )
         )
-        const_w2_ci = wilson_ci(
-            core.const_within2_share * n_timing, n_timing
-        )
+        const_w2_ci = wilson_ci(core.const_within2_share * n_timing, n_timing)
         cells.append(
             MetricCell(
                 output=out,
@@ -901,9 +877,7 @@ def _entry_cells_from_core(
             ("p90_abs_error_hours", lambda a: float(np.percentile(a, 90))),
         ):
             value = float(stat(abs_err_hours))
-            ci = bootstrap_rows_ci(
-                actual, predicted, lambda a, p, s=stat: float(s(np.abs(a - p)))
-            )
+            ci = bootstrap_rows_ci(actual, predicted, lambda a, p, s=stat: float(s(np.abs(a - p))))
             const_abs = np.abs(actual - float(np.median(actual)))
             const_value = float(stat(const_abs))
             cells.append(
@@ -1052,9 +1026,7 @@ def _entry_cells_from_core(
             pred,
             act,
             lambda p, a: (
-                float(np.cov(p, a, ddof=0)[0, 1] / np.var(p))
-                if np.var(p) > 0
-                else float("nan")
+                float(np.cov(p, a, ddof=0)[0, 1] / np.var(p)) if np.var(p) > 0 else float("nan")
             ),
         )
         # CI of |slope - 1|: 0 when the slope CI covers 1.0, else the
@@ -1145,9 +1117,7 @@ def _entry_cells_from_core(
                 )
             )
         else:
-            cells.append(
-                _insufficient(out, "unconditional_gain_mae", regime, len(unc_rows))
-            )
+            cells.append(_insufficient(out, "unconditional_gain_mae", regime, len(unc_rows)))
 
     return cells
 
@@ -1213,8 +1183,7 @@ def evaluate_event_lead_time(
             min_samples=VERDICT_FLOOR,
         ),
         note=(
-            "descriptive (§3.6): median realized hours_to_peak, live "
-            "stratum vs all resolved events"
+            "descriptive (§3.6): median realized hours_to_peak, live stratum vs all resolved events"
         ),
     )
     return _apply_censoring_guard([cell], summary)[0]
@@ -1268,25 +1237,17 @@ def _exit_core(rows: list[EventExitRow]) -> _ExitCore:
             dtype=float,
         ),
         drawdown_avoided=np.array(
-            [
-                r.policy_gain_pct - (r.hold_gain_pct or 0.0)
-                for r in episodes
-            ],
+            [r.policy_gain_pct - (r.hold_gain_pct or 0.0) for r in episodes],
             dtype=float,
         ),
         ladder_drawdown_avoided=np.array(
-            [
-                r.ladder_gain_pct - (r.hold_gain_pct or 0.0)
-                for r in episodes
-            ],
+            [r.ladder_gain_pct - (r.hold_gain_pct or 0.0) for r in episodes],
             dtype=float,
         ),
     )
 
 
-def _asset_groups(
-    episodes: list[EventExitRow], values: np.ndarray
-) -> list[list[float]]:
+def _asset_groups(episodes: list[EventExitRow], values: np.ndarray) -> list[list[float]]:
     groups: dict[int, list[float]] = {}
     for row, value in zip(episodes, values, strict=True):
         groups.setdefault(row.asset_id, []).append(float(value))
@@ -1390,9 +1351,7 @@ def evaluate_event_exit(
     )
     regret_value = float(np.mean(policy_regret))
     regret_baseline = float(np.mean(ladder_regret))
-    regret_ci = bootstrap_rows_ci(
-        policy_regret, ladder_regret, lambda v, _b: float(np.mean(v))
-    )
+    regret_ci = bootstrap_rows_ci(policy_regret, ladder_regret, lambda v, _b: float(np.mean(v)))
     regret_base_ci = bootstrap_rows_ci(
         policy_regret, ladder_regret, lambda _v, b: float(np.mean(b))
     )
@@ -1429,8 +1388,10 @@ def evaluate_event_exit(
     ):
         value = float(stat(core.drawdown_avoided))
         baseline = float(stat(core.ladder_drawdown_avoided))
+
         def stat_fn(sample: list[float], _stat: Callable[..., float] = stat) -> float:
             return float(_stat(np.array(sample, dtype=float)))
+
         ci = bootstrap_ci(
             _asset_groups(episodes, core.drawdown_avoided),
             stat_fn,
@@ -1579,9 +1540,7 @@ def grade_event_model(
     """
     core = _entry_core(entry_rows)
     entry_summary = core.summary
-    entry_cells = _apply_censoring_guard(
-        _entry_cells_from_core(core, regime=regime), entry_summary
-    )
+    entry_cells = _apply_censoring_guard(_entry_cells_from_core(core, regime=regime), entry_summary)
     lead_cell = evaluate_event_lead_time(entry_rows, regime=regime)
     exit_cells, exit_summary = evaluate_event_exit(exit_rows, regime=regime)
     cells = entry_cells + [lead_cell] + exit_cells
@@ -1594,11 +1553,7 @@ def grade_event_model(
     # --- F1: entry precision ---
     n_ranked = len(core.ranked)
     events_total = entry_summary.resolved_events
-    paired = (
-        _paired_precision(entry_rows, paired_v1_rows)
-        if paired_v1_rows is not None
-        else None
-    )
+    paired = _paired_precision(entry_rows, paired_v1_rows) if paired_v1_rows is not None else None
     paired_note = ""
     paired_contradiction = False
     if paired is not None:
@@ -1768,15 +1723,12 @@ def grade_event_model(
     n_gain = len(core.gain_actual)
     fat_bins = [b for b in core.gain_bins if b["n"] >= F5_BIN_MIN_N]
     bad_gain_bins = [
-        b
-        for b in fat_bins
-        if abs(b["mean_pred"] - b["mean_actual"]) > 0.5 * b["mean_actual"]
+        b for b in fat_bins if abs(b["mean_pred"] - b["mean_actual"]) > 0.5 * b["mean_actual"]
     ]
     f5_floor_ok = n_gain >= VERDICT_FLOOR and len(fat_bins) >= 5
     f5_cleared = (
         np.isfinite(core.mean_signed_rel_error)
-        and abs(core.mean_signed_rel_error)
-        <= F5_MAX_ABS_MEAN_SIGNED_REL_ERROR
+        and abs(core.mean_signed_rel_error) <= F5_MAX_ABS_MEAN_SIGNED_REL_ERROR
         and np.isfinite(core.gain_slope)
         and F5_SLOPE_LOW <= core.gain_slope <= F5_SLOPE_HIGH
         and not bad_gain_bins
@@ -1811,9 +1763,7 @@ def grade_event_model(
     ladder_median_da = (
         float(np.median(xcore.ladder_drawdown_avoided)) if n_episodes else float("nan")
     )
-    policy_median_da = (
-        float(np.median(xcore.drawdown_avoided)) if n_episodes else float("nan")
-    )
+    policy_median_da = float(np.median(xcore.drawdown_avoided)) if n_episodes else float("nan")
     da_ci = (
         bootstrap_ci(
             _asset_groups(xcore.episodes, xcore.drawdown_avoided),
@@ -1827,8 +1777,7 @@ def grade_event_model(
         median_cf is not None
         and median_cf.verdict == "better_than_baseline"
         and p25_cf is not None
-        and p25_cf.verdict
-        in ("better_than_baseline", "indistinguishable_from_baseline")
+        and p25_cf.verdict in ("better_than_baseline", "indistinguishable_from_baseline")
         and np.isfinite(policy_median_da)
         and policy_median_da > 0
         and da_ci[0] > 0
@@ -1862,14 +1811,10 @@ def grade_event_model(
     event_entry_validated = all(status[b] == "cleared" for b in ("F1", "F2", "F3"))
     event_exit_validated = status["F6"] == "cleared"
     any_failed = any(s == "failed" for s in status.values())
-    better = (
-        event_entry_validated and event_exit_validated and not any_failed
-    )
+    better = event_entry_validated and event_exit_validated and not any_failed
     declaration_note = ""
     if better:
-        pending = [
-            b for b in ("F4", "F5") if status[b] == "not_yet_falsifiable"
-        ]
+        pending = [b for b in ("F4", "F5") if status[b] == "not_yet_falsifiable"]
         declaration_note = (
             "better on entry and exit; timing/gain calibration not yet "
             f"demonstrated (pending: {', '.join(pending)})"
