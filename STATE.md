@@ -725,6 +725,104 @@ or `STATE.md` existed before 2026-09-09.
   (merge onward) and 7 are pending Dither's explicit
   go-ahead, relayed through the parent.
 
+- **STAGES 6–7 — DEPLOY EXECUTED + LIVE (2026-12-03;
+  deploy execution owner, on Dither's explicit go-ahead
+  given 2026-12-03 05:11 PST).** Step 0 re-verified the
+  staged state ~11h after staging and found NO drift:
+  VPS HEAD 575cef3, FETCH_HEAD ee6f5d2, status exactly
+  the six runbook modifications + the expected untracked
+  survivors, the 20261203T022255Z DB backup present,
+  service active on pre-deploy code. Pre-deploy census
+  recorded for comparison: forecasts gbm-hist-v1 only,
+  182,464 rows / 9,535 assets; labels 1,314,450 rows
+  across 15 legacy types, zero event rows; live DB
+  alembic at 0043; no event columns.
+  - **Merge:** merge-base(HEAD, FETCH_HEAD) == HEAD, so
+    the merge was a fast-forward. The six live fixes
+    were stashed (`pre-deploy-live-fixes-20261203`),
+    HEAD fast-forwarded 575cef3 → ee6f5d2, and the
+    stash popped with NO conflicts — post-merge status
+    is byte-identical in shape to the pre-deploy
+    snapshot (same six modifications, same untracked
+    survivors, now on the ee6f5d2 base). No reset, no
+    force-checkout. All six merged files compile;
+    config.py carries the event settings
+    (`forecast_event_cap_hours`,
+    `forecast_event_model_version =
+    "gbm-hist-v2-event"`).
+  - **Restart + migration verify:** service restarted
+    2026-12-03 13:14:20 UTC; the boot ran alembic
+    0043 → 0044_forecast_event_columns →
+    0045_forecast_event_fields; live DB alembic head
+    is now `0045_forecast_event_fields` and all four
+    event columns exist on forecasts (p_event,
+    expected_peak_gain_pct, p_collapse_event,
+    event_cap_hours). New process cycled normally
+    (NRestarts 0; only routine crawler 429 warnings).
+    The event layer fired inside the service's own
+    first cycle (event label rows observed_at
+    13:16:06 UTC), not only in the manual pass.
+  - **Full pass (Stage 7):** service stopped; the
+    proven driver `/tmp/vps_generate.py`
+    (`ForecastEngine().run()`, PYTHONPATH=/opt/serpent,
+    as serpent) ran detached ~74 min; service
+    restarted after, active, NRestarts 0. Run verdict
+    `status: ok`. V1: 71,095 samples, 9,535 forecasts,
+    new model `forecast_gbm-hist-v1_20261203_142845.pkl`
+    deployed by its comparison gate; run-reported
+    test-slice precision@10 1.0 (6,075 real test
+    samples — a training-time metric, NOT a validation
+    verdict), calibration_error 0.0964, median lead
+    0.80h.
+  - **First live event census:** event labels exist
+    on the live DB for the first time. Completed
+    points 5,539 — ALL events (`event_occurred` =
+    "1" × 5,539; the full completed family × 5,539:
+    event_complete, event_hours_to_peak/trough,
+    event_peak_gain_pct, post-peak + forward-max
+    drawdown, peak bracket + interval-censored).
+    Censored points 231,132 (`event_censored` = "1"
+    only, per the absence semantics), each with a
+    cause row: history_ended 109,038,
+    cap_not_reached 84,475, thin_evidence 27,941,
+    unconfirmed_peak 9,678. EventAssembly from the
+    run payload agrees with the DB exactly and adds
+    `resolved_missing_labels` 0 and
+    `completed_missing_features` 0 — no completed
+    point was lost in assembly. Labels total
+    1,928,562 (pre-deploy 1,314,450). Forecasts:
+    v1 191,999 rows / 9,535 assets (+9,535, exactly
+    the pass's writes); **v2-event rows: 0.**
+  - **Why zero v2 forecasts — the designed outcome,
+    recorded plainly:** `event_forecast` returned
+    `insufficient_data / single_class_event_target`
+    (samples 5,539, events 5,539, forecasts 0). A
+    completed NO-event requires a fully observed cap
+    span (the no-event gate's span IS the whole
+    1008h cap, S05 semantics); snapshot history
+    begins 2026-11-30, so no decision point can have
+    earned one yet — every non-event point is still
+    legitimately censored, and the classifier's
+    target is single-class. The engine refused to
+    train rather than fabricate, exactly as the
+    foundation's honest-data-limit entry predicted.
+    The earliest cap-complete no-event points can
+    appear once the oldest decision points
+    (~2026-11-30) accumulate 1008h of forward
+    evidence (≈ 2027-01-11); v2 forecasts follow
+    once both classes exist with ≥
+    `forecast_event_min_samples` (30) completed
+    samples. Until then the event layer's live
+    product is the label census itself, accumulating
+    every cycle.
+  - **Health:** `system_health` latest rows all
+    `ok` post-restart (write_queue, geckoterminal,
+    dexscreener, website_probe). The three pending
+    amendments (F1–F6 wiring, global reframe,
+    gain-relative confirmation) were NOT touched.
+    This entry is the final deploy record; main is
+    fast-forwarded to carry it (docs-only delta).
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
