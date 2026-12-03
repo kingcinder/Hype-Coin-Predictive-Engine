@@ -2653,3 +2653,151 @@ the new ingestion timestamp fix does not rewrite that history.
 - **Fix (uncommitted):** `ops/score_drift.py` now reproduces the engine write pipeline (`EngineScore`, `forecast_masked`, `engine_score`: mask + `compute_scores` + ensemble blend); `scripts/rescore.py` writes the same blended values so a rescue clears the probe (fusion_boost=0 — decision-time fusion not recoverable from stored data). Verified on the scratch DB: probe ok D=0.000 before and after a full rescore write (147,125 updated, 0 errors). Tests: 46 passed (drift + rescore-compare), 59 passed (parity/lake/rescore-env/validation-surface).
 - **Live drift stays red until the engine restarts** with the new code (running engine MainPID 2171432 predates the fix; no restart done here). After restart the next probe should read ok.
 - **parity red (38 mismatches, 2026-11-21 00:16 UTC, decision 2026-11-16T23:00) is a real lake-vs-SQL divergence, not the rescore (it never touches features) and not migration 0039 (run predates it).** Root cause: the lake's first-wins dedupe picks an earlier observation of an hourly bucket than SQL's snapshot (e.g. asset 1303, 07:00/src2: lake obs 07:20:14 vs SQL 07:20:44 — the pair was created in SQL at 07:20:44, so SQL's snapshot is a later observation). **No lake rebuild** — the lake data is complete; the fix is the reconstruction's row selection in `features/lake.py` (owner decision; not implemented). Alternative: parity SQL side reads stored `Feature` rows (methodology change, needs sign-off). Report: reports/drift-parity-rebaseline-20261120.md.
+
+## TRACK B — CENSORING-HONEST TRAINING (2026-12-03, Dither-ordered "BOTH")
+
+# Track B — Censoring-Honest Training: Design + Ruling
+
+Branch: `fix/trackb-censoring` (worktree `~/workspace/event-worktrees/trackb-censoring`, off main `bd86e56`).
+
+## Problem
+
+Live v2 training was single-class: a completed NO-event required a fully
+observed 1008h cap span, snapshot history begins 2026-11-30, so the live
+pool was 5,539 completed events and 0 completed no-events, and
+`EventForecastEngine` returned `insufficient_data /
+single_class_event_target`, writing zero v2 forecasts.
+
+## Designs evaluated
+
+### (i) Tiered-span negatives — CHOSEN
+
+A censored point observed for span S with no event mints a negative
+denominated at the largest span tier <= S, from the ladder
+`(24, 72, 168, 336, 672, 1008)` hours. Training then denominates at a
+single horizon H: the largest tier (cap first) at which the pooled,
+re-denominated sample set clears `forecast_event_min_samples`, survives
+the chronological purge split, and carries both classes on the train
+side. Every sample is re-denominated at H by its own facts:
+
+- denominated negative: 0 at any horizon <= its tier, ineligible above;
+- completed no-event: 0 at every horizon <= cap;
+- completed event: 1 iff `hours_to_peak <= H`, else 0 — an event that
+  peaked at 500h genuinely had not occurred at 72h, so it is a true
+  negative at 72h, not a discarded positive;
+- an event with no peak time denominates only at the cap.
+
+Forecast rows are stamped with H as their denomination
+(`event_cap_hours` column + `details.training_horizon_hours` /
+`denomination_hours`; `details.cap_hours` still records the 1008h
+censoring cap), so a 72h-trained `p_event` can never be read as a
+1008h probability. When cap-complete data exists, H = 1008 and
+behaviour, denomination, and stored values are exactly the
+pre-Track-B ones.
+
+### (ii) Per-sample horizon targets — REJECTED
+
+Each sample keeps its own horizon and the classifier learns
+"p(event within its own horizon)" (or a time-to-event head). Fatal
+flaw: the binary target becomes a mixture of different quantities —
+p(within 24h), p(within 72h), p(within 1008h) are not the same
+probability — so the fitted value is denominated at nothing, violating
+the S19 denomination contract the rest of the tree reads by. Adding
+the horizon as a feature does not rescue it: at prediction time the
+model must be queried at the cap (1008h), a horizon at which the
+training set contains (today) zero negatives, so the cap-denominated
+output is pure extrapolation outside the negative class's support,
+and the horizon feature is itself confounded with point age and
+censoring cause (leakage-shaped). A proper time-to-event /
+discrete-hazard head (S07/S08 machinery) is the honest version of
+this design, but it replaces the classifier + isotonic calibration +
+`p_event` consumer contract wholesale — out of proportion to the
+blocker, and it changes what every S19 consumer reads. Tiered
+denomination keeps one homogeneous, named denomination per training
+run, which is exactly what the existing contract can carry.
+
+## Honesty rules (load-bearing)
+
+- Span source: the label generator now writes
+  `event_observed_span_hours` for censored points — hours from the
+  decision point to the LAST forward print actually observed (0 when
+  none). The forecaster mints only from that row. Fallback for
+  pre-Track-B live rows (no span row): `censored_cap_not_reached`
+  only, using the censored row's `observed_at` minus the point time —
+  that cause certifies prints reached the generation hour, so the
+  span is derivable; `censored_history_ended` without a span row
+  mints nothing (its last print time is genuinely unknown).
+- Only causes `censored_cap_not_reached` and `censored_history_ended`
+  may mint: both certify the observed span passed the evidence-density
+  judgement and no qualifying rise was seen. `censored_thin_evidence`
+  (density failed — an event could hide in the gaps) and
+  `censored_unconfirmed_peak` (a qualifying rise WAS seen) never mint,
+  at any span.
+- A span below the smallest tier (24h) mints nothing: a 2h-observed
+  point stays censored. A 72h-observed point denominates at 72h,
+  never at 168h or the cap.
+- A denominated negative's purge resolution time is its observed
+  span, not the cap.
+- Denominated negatives carry no `event_forward_max_drawdown_pct`
+  (the generator never wrote one for censored points), so they do not
+  vote on the collapse-within-cap target — that sub-model still
+  trains on completed points only. Compromise, recorded: until
+  cap-complete data exists, `p_collapse_event` on tier-trained rows
+  is fitted from completed points while `p_event` is fitted from the
+  denominated pool; both are stamped at the training horizon.
+- Positives are unchanged as labelled; the v1 (24h) layer is
+  untouched (no v1 code, labels, or rows modified).
+
+## Label contract change
+
+Censored points now carry three rows instead of two:
+`event_censored`, `event_censoring_cause`, and the new
+`event_observed_span_hours`. The span row makes no outcome claim, so
+the censored-only contract (no completed-state label, above all no
+`event_occurred="0"`) is unchanged in substance;
+`tests/test_event_censoring_edges.py::_assert_censored_only` was
+updated to the three-row set with the reason recorded in the test.
+On completion the span row is deleted with the other censored rows.
+
+## Census
+
+`EventAssembly` gains `denominated_negatives`: minted points are IN
+`samples` and NOT in `censored`, so the S10 accounting identity
+(samples + censored + resolved_missing_labels +
+completed_missing_features = bookkept points) is preserved. A point
+that would mint but has no usable features stays in the censored
+census. `run()` returns `training_horizon_hours` and
+`training_denominated_negatives` on success, and metrics gain
+`event.training_horizon_hours` / `event.denominated_negatives`.
+`single_class_event_target` is still returned when NO tier yields a
+two-class train set — the refusal is preserved, it is just no longer
+triggered by span-short live data.
+
+## Verification
+
+- New suite `tests/test_event_censoring_training.py`: 8 tests covering
+  (a) 72h mint at tier 72, (b) 2h no-mint, thin/unconfirmed no-mint,
+  span fallback rules, (c) training on positives + denominated
+  negatives (status ok, horizon 72, v2 rows stamped at 72h), (d)
+  positives unchanged + re-denomination by peak time, (e) no v1 rows
+  written.
+- Targeted + label-family suites pass; forecast blast radius
+  (-k "event or forecast or hazard or staleness or label", ~420
+  tests): 1 failure, proven pre-existing and unrelated —
+  `test_leakage_audit.py::test_forecast_status_uses_trainable_
+  feature_aligned_label_pairs` fails identically when
+  `tests/test_forecast.py` runs before it in ANY subset (that file
+  mutates the shared cached `Settings.forecast_min_samples` to 5;
+  the full-suite order masks it). It passes alone, with Track B's
+  file, and in the full gate.
+- **Full `make gate` GREEN** on the committed branch (log
+  `~/workspace/event-build/track-b-gate.log`): ruff check, ruff
+  format --check, typecheck, broken imports, declared deps, lock
+  sync, and pytest all PASS (pytest reached 100% under `-x`, so zero
+  failures; coverage 82.38% vs 75.7% required).
+
+## Out of scope, untouched
+
+The three pending amendments (F1–F6 validation gate wiring, global
+research-priority reframe, gain-relative peak confirmation) were not
+touched.
