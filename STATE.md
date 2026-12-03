@@ -691,6 +691,40 @@ or `STATE.md` existed before 2026-09-09.
   once more at the end so the repo ledger carries the
   complete record (docs-only delta).
 
+- **STAGE 6 — DEPLOY BLOCKED AT THE MERGE STEP (2026-12-02;
+  explicit user go-ahead required before proceeding).**
+  Completed and verified: release bundle built from main
+  (ee6f5d2) by `scripts/build_release_bundle.sh` —
+  `~/workspace/event-build-release/hype-coin-ee6f5d2537f2.
+  bundle`, sha256 `4bbaed09b9f1be1db22c393826dc9517616fb
+  512115ef42fcbb16fb2dd90a0b4`, 5,012,621 bytes; shipped
+  to the VPS via the driver `put` and the sha256
+  re-verified identical on the VPS. Pre-deploy snapshot:
+  VPS HEAD `575cef3ab8f63a2c1d6dc3b5de117f52f5d7859d`,
+  six tracked modifications (the runbook's six:
+  config.py, whale_tracker.py, data_quality.py,
+  service.py, mempool/evm.py, ops/notifier.py) + the
+  expected untracked survivors (.env.bak-20261201,
+  .serpent-branch, backfill-prep/, backup_db.py, six
+  *.bak-20261201). Fresh DB backup taken:
+  `/opt/serpent/data/backups/serpent-backup-
+  20261203T022255Z/serpent.db`. Fetch completed: the
+  bundle was copied to /tmp on the VPS (the serpent user
+  cannot traverse /home/ubuntu, mode 750) and
+  `git fetch` as serpent landed FETCH_HEAD =
+  ee6f5d2537f2186ea02b6c6830bde3ef33f42f80. **The merge
+  was NOT run:** at that point a system execution-risk
+  check flagged the fetched bundle content, and the
+  governing instruction is to stop and obtain the user's
+  explicit go-ahead before processing content that can
+  run code (the merge, the service restart/migration,
+  and the Stage 7 pass all execute it). The VPS is in a
+  clean, safe state: service still active on the
+  pre-deploy code (575cef3), no working-tree change (a
+  fetch touches no files), backup in place. Stages 6
+  (merge onward) and 7 are pending Dither's explicit
+  go-ahead, relayed through the parent.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
