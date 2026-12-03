@@ -625,6 +625,44 @@ or `STATE.md` existed before 2026-09-09.
   ancestor of `event/integration`, so stash → fast-forward →
   pop holds).
 
+- **FULL GATE RE-RUN 4 — stale expectation FIXED under parent
+  authorization; FULL GATE GREEN (gates-stage closing owner,
+  2026-12-02).** The tuple contract was verified from merged
+  source before touching any test: `FeatureFactory.
+  _forecast_probability` returns `tuple[float | None,
+  str | None]` — `(value, denomination)` — by design
+  (docstring + the denomination contract in
+  `common/forecast_denomination.py`); its production caller
+  (factory.py:608) unpacks the tuple. The fix is test-only
+  (commit 63af1c4): `test_staleness_guard.py`'s fresh case now
+  expects `(0.42, "24h")` and — same staleness, caught by the
+  authorized sibling sweep before it could fail the re-run —
+  the stale case now expects the unknown pair `(None, None)`
+  instead of bare `None`. Repo-wide sweep for the same
+  pattern: `tests/test_event_consumers.py` already asserts
+  the tuple (S19's own updated suite); no other test asserts
+  the old scalar contract. No production code changed. Gate
+  history of this closing run, for the record: run 5 (log
+  `gate-run-5.log`) passed steps 1–6 and was SIGTERM'd at
+  ~15% of pytest by a runtime restart — environmental, no
+  test failed; run 6 was therefore launched detached
+  (setsid/nohup) with the same recorded environment
+  (log: `~/workspace/event-build/gate-run-6.log`). **Run 6
+  verdict: `make gate` exit 0 — ALL SEVEN STEPS PASS:**
+  ruff check, ruff format --check, typecheck, broken
+  imports, declared deps, lock sync, and pytest to 100%
+  (1,914 tests collected; with `-x` in force, reaching
+  100% with passes and skips only is itself proof of zero
+  failures; coverage 82.35% against the 75.7% requirement).
+  The `-q` count line was not captured in the log; the
+  verdict stands on the gate's own exit code. (The
+  `.pytest_cache` lastfailed entry naming
+  `test_event_fixture_slow.py::
+  test_gap_does_not_break_density_over_observed_horizon`
+  is a stale remnant: that test was renamed in the S05
+  arbitration and no longer exists under that nodeid —
+  verified directly.) Stages 5–7 proceed on this verdict.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
