@@ -119,15 +119,76 @@ def test_sample_assembly_excludes_censored_points(session) -> None:
         _censored_point(session, asset_b, ts)
     session.flush()
 
-    samples, censored = engine._collect_event_samples(session, DECISION_TS)
+    assembly = engine._collect_event_samples(session, DECISION_TS)
+    samples = assembly.samples
 
-    assert censored == 3
+    assert assembly.censored == 3
+    assert assembly.censored_by_cause == {"cause_unrecorded": 3}
+    assert assembly.resolved_missing_labels == 0
+    assert assembly.completed_missing_features == 0
     assert len(samples) == 4
     assert all(sample.asset_id == asset_a.id for sample in samples)
     assert sum(sample.occurred for sample in samples) == 2
     event_sample = next(sample for sample in samples if sample.occurred == 1)
     assert event_sample.hours_to_peak == 12.0
     assert event_sample.peak_gain_pct == 0.6
+
+
+def test_sample_assembly_census_counts_every_exclusion(session) -> None:
+    """S10 census discipline, harvested into the event engine: every
+    bookkept point is accounted for exactly once — samples, censored by
+    cause, resolved-but-missing-labels, completed-but-missing-features.
+    """
+    engine = EventForecastEngine()
+    ts = T0
+
+    sampled = _asset(session, "CEN1")
+    _features(session, sampled, ts, signal=1.0)
+    _completed_point(session, sampled, ts, occurred=True)
+
+    caused = _asset(session, "CEN2")
+    _censored_point(session, caused, ts)
+    _label(session, caused, ts, "event_censoring_cause", "censored_cap_not_reached")
+
+    uncaused = _asset(session, "CEN3")
+    _censored_point(session, uncaused, ts)
+
+    missing_labels = _asset(session, "CEN4")
+    _features(session, missing_labels, ts, signal=0.5)
+    _label(session, missing_labels, ts, "event_forward_max_drawdown_pct", "-0.200000")
+    _label(session, missing_labels, ts, "event_complete", "1")
+
+    missing_features = _asset(session, "CEN5")
+    _completed_point(session, missing_features, ts, occurred=False)
+    session.flush()
+
+    assembly = engine._collect_event_samples(session, DECISION_TS)
+
+    assert len(assembly.samples) == 1
+    assert assembly.censored == 2
+    assert assembly.censored_by_cause == {
+        "cause_unrecorded": 1,
+        "censored_cap_not_reached": 1,
+    }
+    assert assembly.resolved_missing_labels == 1
+    assert assembly.completed_missing_features == 1
+    accounted = (
+        len(assembly.samples)
+        + assembly.censored
+        + assembly.resolved_missing_labels
+        + assembly.completed_missing_features
+    )
+    assert accounted == 5
+
+    result = engine.run(session, decision_ts=DECISION_TS)
+    assert result["status"] == "insufficient_data"
+    assert result["censored"] == 2
+    assert result["censored_by_cause"] == {
+        "cause_unrecorded": 1,
+        "censored_cap_not_reached": 1,
+    }
+    assert result["resolved_missing_labels"] == 1
+    assert result["completed_missing_features"] == 1
 
 
 def test_event_forecast_rows_schema(session) -> None:

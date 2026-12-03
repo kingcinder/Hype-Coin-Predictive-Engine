@@ -395,6 +395,99 @@ or `STATE.md` existed before 2026-09-09.
     does not mirror p_event into details. S12 introduces no
     third location for either value. No reconciliation needed.
 
+- **S10 sample assembly ADJUDICATED — NOT MERGED (superseded, not
+  defective); its census discipline HARVESTED into the event
+  engine.** Verdict evidence regenerated on its branch (the held
+  gate log was wiped by restarts): `test_event_sample_assembly.py`
+  + `test_forecast_inference.py` 16 passed, `test_forecast.py` 28
+  passed, exit 0 — the branch is green on its own terms. The merge
+  the stage brief prescribed (two recorded alignments) was NOT
+  executed, because source analysis showed the alignments are
+  insufficient and the brief's premise (align two seams) does not
+  survive contact with the code:
+  - S10 was built against S06's unmerged emission vocabulary,
+    which differs from the foundation emitter's in more places
+    than alignment (a) names: its censored constant is `"censored"`
+    (foundation writes `event_censored`), and its `_event_sample`
+    requires the legacy outcome names (`ignition`, `collapse`,
+    `forward_max_gain_pct`, `hours_to_peak`) at resolved points —
+    foundation event points carry NONE of those; they carry the
+    `event_*` family. Merged with only the recorded alignments,
+    completed event points would be counted
+    `resolved_missing_labels` and excluded, and censored points
+    would fall through to S10's legacy universe and vanish from
+    its census — the assembly would misreport the integrated
+    emitter's population while appearing to work.
+  - The integrated `EventForecastEngine._collect_event_samples`
+    already performs event assembly against the foundation
+    vocabulary (reads only the `event_*` family, counts censored
+    points, excludes them from training, per-sample
+    resolution-time purge in its split). Nothing on the integrated
+    tree consumes S10's `y_event` / `hours_to_peak` /
+    `peak_gain_pct` sample fields. Same pattern as S01/S03/S04/
+    S06/S12: a parallel implementation of a brief the foundation
+    already covers.
+  - **S09 seam (2) closes as MOOT:** it existed to keep
+    `event_end` flowing into S10's collector; the collector never
+    lands. S09's `event_end` population stays where it was merged
+    (the v1 split).
+  - **Harvest (the two genuine gaps S10's design identified in
+    the integrated engine):** `_collect_event_samples` now returns
+    an `EventAssembly` (samples + census) instead of
+    `(samples, censored)`: censored points are counted BY CAUSE
+    (`event_censoring_cause` added to `_EVENT_LABEL_TYPES`; a
+    censored point without a cause row lands in the explicit
+    `cause_unrecorded` bucket), a completed point missing
+    `event_occurred` is counted as `resolved_missing_labels`
+    instead of silently skipped, and a completed point without
+    usable features is counted as `completed_missing_features`.
+    Every `run()` return that carries `censored` now also carries
+    `censored_by_cause` / `resolved_missing_labels` /
+    `completed_missing_features`, so the Stage-7 census reports
+    them. Tests: the existing assembly test updated to the new
+    return type (assertions preserved, census zeros asserted) +
+    a new census test pinning every bucket and the run()-level
+    surfacing. Event family after the harvest: 194 passed.
+    S10's branch and its tests stay on record unmerged.
+
+- **Fixture seam REWIRED — 9/9 acceptance fixtures pass; one
+  expectation CORRECTED under ruling (5B exit-window s02).** The
+  seam in `tests/test_event_fixtures.py` now drives two production
+  writers under one verdict, per the gates-stage scoping: the
+  foundation event generator runs at each fixture's own generation
+  time and decides the point's resolution; the legacy outcome
+  writer (the production per-point primitives `forward_path` /
+  `harvest_path` / `exit_window_feasible`, composed exactly as
+  `seed_labels_at_feature_timestamps` composes them) describes a
+  point in the legacy vocabulary ONLY when the event generator
+  completed it, computed over the cap-horizon path — its
+  completion verdict replaces the window-era evidence gates (the
+  foundation gates a no-event zero on `event_evidence_sufficient`
+  over the whole cap, an event on peak confirmation). Censored
+  points carry no outcome rows. Bookkeeping is translated at the
+  seam (`event_censored`-only-when-censored →
+  explicit `censored` "1"/"0"; `event_complete` likewise). No
+  expectation was weakened.
+  - **5B ruling — expectation corrected, `exit_window_feasible_
+    s02` "1" → "0":** with the seam faithful (verified two ways:
+    the seam AND the production seed writer run natively on the
+    fixture both compute "0"), the original expectation contradicts
+    the merged S14 semantics it purports to pin. The exit window
+    is judged at each size's executable-peak row; at f=0.02 the
+    thin spike row still wins the argmax (fill 1.0 vs a flat
+    row's 0.9804, `_exec_price` verified numerically), and at
+    that row the depth leg (D ≥ 50% of episode peak depth) fails:
+    $2k < $50k. At f=0.10 the spike's fill (0.333) loses to the
+    flat rows (0.909), so s10 stays "1" — the asymmetry is the
+    mechanism, not noise. S20's expectation rested on the
+    seed-fixture docstring's constant-depth claim ("legs pass at
+    f=0.02/0.10 in every non-censored fixture"), which the 5B
+    depth override voids; that docstring and the 5B comment are
+    corrected in the same commit. The correction runs in the
+    mission's direction — a peak you cannot sell into is not a
+    feasible exit — and the production code was NOT changed to
+    fit the test.
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`

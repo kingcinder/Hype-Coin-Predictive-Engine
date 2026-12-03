@@ -63,6 +63,7 @@ LABEL_EVENT_HOURS_TO_TROUGH = "event_hours_to_trough"
 LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT = "event_forward_max_drawdown_pct"
 LABEL_EVENT_COMPLETE = "event_complete"
 LABEL_EVENT_CENSORED = "event_censored"
+LABEL_EVENT_CENSORING_CAUSE = "event_censoring_cause"
 
 _EVENT_LABEL_TYPES = (
     LABEL_EVENT_OCCURRED,
@@ -72,7 +73,13 @@ _EVENT_LABEL_TYPES = (
     LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT,
     LABEL_EVENT_COMPLETE,
     LABEL_EVENT_CENSORED,
+    LABEL_EVENT_CENSORING_CAUSE,
 )
+
+#: Census bucket for a censored point whose emitter row carries no
+#: ``event_censoring_cause`` (pre-adoption labels, or a cause the
+#: emitter could not name). The count is reported, never hidden.
+CAUSE_UNRECORDED = "cause_unrecorded"
 
 HEALTH_COMPONENT = "forecast_event"
 
@@ -133,6 +140,24 @@ class EventSample:
 
 
 @dataclass(frozen=True)
+class EventAssembly:
+    """One ``_collect_event_samples`` pass: the samples plus the census.
+
+    Every bookkept decision point is accounted for exactly once:
+    ``len(samples) + censored + resolved_missing_labels +
+    completed_missing_features`` equals the number of points the pass
+    partitioned (points carrying neither bookkeeping row are outside
+    the event universe entirely and are not counted).
+    """
+
+    samples: list[EventSample]
+    censored: int
+    censored_by_cause: dict[str, int]
+    resolved_missing_labels: int
+    completed_missing_features: int
+
+
+@dataclass(frozen=True)
 class EventModel:
     event_classifier: Any | None
     event_calibrator: IsotonicRegression | None
@@ -159,7 +184,14 @@ class EventForecastEngine:
         decision_ts = ensure_utc(decision_ts or utc_now())
         if not self.settings.forecast_enabled:
             return {"status": "disabled"}
-        samples, censored = self._collect_event_samples(session, decision_ts)
+        assembly = self._collect_event_samples(session, decision_ts)
+        samples = assembly.samples
+        censored = assembly.censored
+        census = {
+            "censored_by_cause": assembly.censored_by_cause,
+            "resolved_missing_labels": assembly.resolved_missing_labels,
+            "completed_missing_features": assembly.completed_missing_features,
+        }
         events = sum(sample.occurred for sample in samples)
         min_samples = _event_min_samples(self.settings)
         if len(samples) < min_samples:
@@ -178,6 +210,7 @@ class EventForecastEngine:
                 "samples": len(samples),
                 "events": events,
                 "censored": censored,
+                **census,
                 "forecasts": 0,
             }
         split = self._training_split(samples)
@@ -193,6 +226,7 @@ class EventForecastEngine:
                 "samples": len(samples),
                 "events": events,
                 "censored": censored,
+                **census,
                 "forecasts": 0,
             }
         train, test = split
@@ -210,6 +244,7 @@ class EventForecastEngine:
                 "samples": len(samples),
                 "events": events,
                 "censored": censored,
+                **census,
                 "forecasts": 0,
             }
         predicted = self._predict(session, model, decision_ts)
@@ -237,21 +272,29 @@ class EventForecastEngine:
             "samples": len(samples),
             "events": events,
             "censored": censored,
+            **census,
             "forecasts": len(predicted),
             "metrics": dict(self._last_metrics),
         }
 
     # ---------------------------------------------------------------- dataset
 
-    def _collect_event_samples(
-        self, session: Session, decision_ts: datetime
-    ) -> tuple[list[EventSample], int]:
-        """Completed event decision points only.
+    def _collect_event_samples(self, session: Session, decision_ts: datetime) -> EventAssembly:
+        """Completed event decision points only, with a full census.
 
         A point becomes a sample iff it carries ``event_complete="1"`` and
         an ``event_occurred`` value; censored points (``event_censored``
-        only) are excluded by construction and merely counted for the
-        honest-data-limit report.
+        only) are excluded by construction. Nothing is dropped silently:
+        censored points are counted BY CAUSE (the emitter's
+        ``event_censoring_cause`` row is authoritative; a censored point
+        without one lands in ``cause_unrecorded``), a completed point
+        missing its ``event_occurred`` outcome is counted as
+        ``resolved_missing_labels`` (a generator contract violation,
+        never half-trained), and a completed point without usable
+        features is counted as ``completed_missing_features``. The
+        census discipline is S10's, harvested at its not-merged ruling:
+        ``len(samples) + censored + resolved_missing_labels +
+        completed_missing_features`` accounts for every bookkept point.
         """
         values_by_key: dict[tuple[int, datetime], dict[str, str]] = defaultdict(dict)
         for label in session.scalars(
@@ -269,16 +312,23 @@ class EventForecastEngine:
 
         samples: list[EventSample] = []
         censored = 0
+        censored_by_cause: dict[str, int] = defaultdict(int)
+        resolved_missing_labels = 0
+        completed_missing_features = 0
         for (asset_id, ts), values in sorted(values_by_key.items()):
             if values.get(LABEL_EVENT_CENSORED) == "1":
                 censored += 1
+                cause = values.get(LABEL_EVENT_CENSORING_CAUSE) or CAUSE_UNRECORDED
+                censored_by_cause[cause] += 1
                 continue
             if values.get(LABEL_EVENT_COMPLETE) != "1":
                 continue
             if LABEL_EVENT_OCCURRED not in values:
+                resolved_missing_labels += 1
                 continue
             features = self._v1._features_at(session, asset_id, ts)
             if not features:
+                completed_missing_features += 1
                 continue
             samples.append(
                 EventSample(
@@ -292,7 +342,13 @@ class EventForecastEngine:
                     forward_max_drawdown_pct=_float(values, LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT),
                 )
             )
-        return samples, censored
+        return EventAssembly(
+            samples=samples,
+            censored=censored,
+            censored_by_cause=dict(sorted(censored_by_cause.items())),
+            resolved_missing_labels=resolved_missing_labels,
+            completed_missing_features=completed_missing_features,
+        )
 
     @staticmethod
     def _matrix(samples: list[EventSample]) -> np.ndarray:

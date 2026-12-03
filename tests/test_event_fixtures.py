@@ -30,25 +30,27 @@ must be recomputed):
   the reference (but not 1.5x) resets/replaces the reference;
 - peak/trough ties break to the earliest timestamp.
 
-EXPECTED STATE ON THIS BRANCH: these tests FAIL against the legacy
-24h-window generator at HEAD, and that failure is the point — they
-pin the new semantics before the new generator exists. The legacy
-generator computes within-window outcomes correctly (the spec above
-was derived from its constants), so fixtures whose events complete
-inside 24h fail ONLY on the missing ``event_complete``/``censored``
-bookkeeping rows; fixtures that need the cap scan (2, 3, 4B) fail on
-outcome values/absences as well. No expectation in this file may be
-weakened to make a legacy run pass.
-
-INTEGRATION SEAM: ``generate_event_labels`` below is the only place
-that knows which generator entry point produced the labels. At HEAD
-it drives ``forecast.labels.seed_labels_at_feature_timestamps`` (the
-generator's feature-aligned public entry point — one decision point
-per fixture, so the 12k-snapshot fixtures stay O(path); the
-``LabelEngine.generate`` entry point treats every snapshot as a
-decision point and is O(path^2) over these grids). When the event
-generator lands, repoint this one function at its per-decision-point
-entry point; the fixture assertions do not change.
+INTEGRATION SEAM (landed): ``generate_event_labels`` below is the
+only place that knows which writers produced the labels. It drives
+two production writers under one verdict. The foundation event
+generator (``forecast.labels.generate_event_labels``) runs at the
+fixture's own generation time and decides the point's resolution —
+completed event, completed no-event, or censored — under the event
+cap. Its verdict IS the evidence gate for the outcome rows: the
+legacy outcome writer (the production per-point primitives
+``forward_path`` / ``harvest_path`` / ``exit_window_feasible``,
+composed exactly as ``seed_labels_at_feature_timestamps`` composes
+them) describes a point in the legacy vocabulary ONLY when the
+event generator completed it, computed over the cap-horizon path —
+the outcome math is horizon-free; the 24h window was a caller
+setting, and the event build replaces it with the cap for this
+acceptance purpose. A censored point carries NO outcome rows —
+never a fabricated zero. Bookkeeping is translated at the seam:
+the foundation writes ``event_censored`` only when censored and
+``event_complete`` only when complete; the fixture vocabulary
+carries both rows explicitly (``"1"``/``"0"``). One decision point
+per fixture, so the 12k-snapshot fixtures stay O(path). No
+expectation in this file was weakened to make the seam pass.
 """
 
 from __future__ import annotations
@@ -59,7 +61,24 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from forecast.labels import seed_labels_at_feature_timestamps
+from common.config import get_settings
+from common.time import ensure_utc
+from forecast.harvest import exit_window_feasible, harvest_path
+from forecast.labels import (
+    LABEL_COLLAPSE,
+    LABEL_IGNITION,
+    aligned_exit_window_rows,
+    aligned_harvest_rows,
+    exit_window_label_specs,
+    forward_label_specs,
+    forward_path,
+    harvest_label_specs,
+    point_in_time_depth_series,
+    upsert_label,
+)
+from forecast.labels import (
+    generate_event_labels as _foundation_generate_event_labels,
+)
 from storage import models
 from storage.repository import upsert_asset, upsert_pool_and_pair
 from tests.conftest import seed_reference
@@ -97,16 +116,7 @@ OUTCOME_LABEL_TYPES = (
 # ── the integration seam ────────────────────────────────────────────────────
 
 
-def generate_event_labels(session, *, asset_id: int, generation_ts: datetime) -> dict[str, str]:
-    """Run the label generator and read back the labels at T0.
-
-    THE SEAM: integration repoints this function at the event-based
-    generator when it lands. Everything below it (fixtures,
-    expectations) is generator-agnostic.
-    """
-    counts = seed_labels_at_feature_timestamps(session, decision_ts=generation_ts)
-    session.commit()
-    assert counts["decision_points"] >= 1, "generator never processed the fixture point"
+def _labels_at(session, asset_id: int) -> dict[str, str]:
     rows = session.scalars(
         select(models.Label).where(
             models.Label.asset_id == asset_id,
@@ -114,6 +124,144 @@ def generate_event_labels(session, *, asset_id: int, generation_ts: datetime) ->
         )
     ).all()
     return {row.label_type: row.label_value for row in rows}
+
+
+def _write_legacy_outcomes(
+    session,
+    *,
+    asset_id: int,
+    generation_ts: datetime,
+    cap: timedelta,
+) -> None:
+    """The legacy outcome writer over the cap-horizon path.
+
+    Composes the production per-point primitives exactly as
+    ``seed_labels_at_feature_timestamps`` composes them (same entry
+    convention, same spec writers, same label source), over the
+    forward rows in ``(T0, T0 + cap]`` instead of the 24h window.
+    Called only for points the event generator completed — its
+    completion verdict replaces the window-era evidence gates (the
+    foundation gates a no-event zero on ``event_evidence_sufficient``
+    over the whole cap, and an event on peak confirmation; a point
+    that passed either has earned its outcome rows).
+    """
+    settings = get_settings()
+    entry_snap = session.scalar(
+        select(models.MarketSnapshot)
+        .join(models.Pair, models.Pair.id == models.MarketSnapshot.pair_id)
+        .where(
+            models.Pair.base_asset_id == asset_id,
+            models.MarketSnapshot.ts <= T0,
+            models.MarketSnapshot.observed_at <= generation_ts,
+            models.MarketSnapshot.price_usd.is_not(None),
+            models.MarketSnapshot.price_usd > 0,
+        )
+        .order_by(models.MarketSnapshot.ts.desc())
+        .limit(1)
+    )
+    assert entry_snap is not None and entry_snap.price_usd is not None
+    entry_price = float(entry_snap.price_usd)
+
+    future_snaps = session.scalars(
+        select(models.MarketSnapshot)
+        .join(models.Pair, models.Pair.id == models.MarketSnapshot.pair_id)
+        .where(
+            models.Pair.base_asset_id == asset_id,
+            models.MarketSnapshot.ts > T0,
+            models.MarketSnapshot.ts <= T0 + cap,
+            models.MarketSnapshot.observed_at <= generation_ts,
+            models.MarketSnapshot.price_usd.is_not(None),
+            models.MarketSnapshot.price_usd > 0,
+        )
+        .order_by(models.MarketSnapshot.ts)
+    ).all()
+    future_points = [
+        (ensure_utc(snap.ts), float(snap.price_usd))
+        for snap in future_snaps
+        if snap.price_usd is not None
+    ]
+    path = forward_path(entry_price, ensure_utc(T0), future_points)
+    assert path is not None, "completed point has no forward path"
+
+    source = f"feature-aligned:{settings.forecast_model_version}"
+
+    def write(label_type: str, label_value: str) -> None:
+        upsert_label(
+            session,
+            asset_id=asset_id,
+            ts=T0,
+            label_type=label_type,
+            label_value=label_value,
+            decision_ts=generation_ts,
+            source=source,
+        )
+
+    write(
+        LABEL_IGNITION,
+        "1" if path.max_gain_pct >= settings.forecast_ignition_threshold else "0",
+    )
+    for label_type, value, _count_key in forward_label_specs(path):
+        write(label_type, f"{value:.6f}")
+    depth_series = point_in_time_depth_series(session, asset_id=asset_id, observed_by=generation_ts)
+    hpath = harvest_path(
+        entry_price,
+        ensure_utc(T0),
+        aligned_harvest_rows(future_points, depth_series),
+        settings=settings,
+    )
+    if hpath is not None:
+        for label_type, label_value in harvest_label_specs(hpath):
+            write(label_type, label_value)
+    ewin = exit_window_feasible(
+        aligned_exit_window_rows(
+            [
+                (ensure_utc(snap.ts), float(snap.price_usd), snap.volume_usd)
+                for snap in future_snaps
+                if snap.price_usd is not None
+            ],
+            depth_series,
+        ),
+        settings=settings,
+    )
+    if ewin is not None:
+        for label_type, label_value in exit_window_label_specs(ewin):
+            write(label_type, label_value)
+    write(
+        LABEL_COLLAPSE,
+        "1" if path.max_drawdown_pct <= settings.forecast_collapse_threshold else "0",
+    )
+    session.flush()
+
+
+def generate_event_labels(session, *, asset_id: int, generation_ts: datetime) -> dict[str, str]:
+    """Run the generators and read back the labels at T0.
+
+    THE SEAM: the foundation event generator decides the point's
+    resolution at the fixture's own generation time; the legacy
+    outcome writer describes the point only if it completed.
+    Everything below this function (fixtures, expectations) is
+    generator-agnostic.
+    """
+    settings = get_settings()
+    cap = timedelta(hours=settings.forecast_event_cap_hours)
+    counts = _foundation_generate_event_labels(session, decision_ts=generation_ts)
+    session.commit()
+    processed = counts["completed_events"] + counts["completed_no_events"] + counts["censored"]
+    assert processed >= 1, "event generator never processed the fixture point"
+
+    labels = _labels_at(session, asset_id)
+    completed = labels.get(LABEL_EVENT_COMPLETE) == "1"
+    if completed:
+        _write_legacy_outcomes(session, asset_id=asset_id, generation_ts=generation_ts, cap=cap)
+        session.commit()
+        labels = _labels_at(session, asset_id)
+
+    # Bookkeeping translation: the foundation writes event_censored
+    # only when censored and event_complete only when complete; the
+    # fixture vocabulary carries both rows explicitly.
+    labels[LABEL_CENSORED] = "1" if labels.get("event_censored") == "1" else "0"
+    labels[LABEL_EVENT_COMPLETE] = "1" if completed else "0"
+    return labels
 
 
 # ── fixture seeding ─────────────────────────────────────────────────────────
@@ -163,7 +311,9 @@ def _seed_fixture(
     (1 + f)`` and EV peaks sit at the spot-peak row) unless a fixture
     overrides it per-minute; trailing volume is a constant $50k, which
     makes the exit-window legs pass at f=0.02/0.10 and fail at f=0.25
-    (20% slippage > the 10% cap) in every non-censored fixture.
+    (20% slippage > the 10% cap) in every non-censored fixture whose
+    depth is constant — Fixture 5B's thin-depth override is the one
+    exception, and its s02 verdict is pinned there deliberately.
     """
     chain, source = seed_reference(session)
     asset = upsert_asset(
@@ -476,6 +626,18 @@ def test_fixture_5b_thin_depth_spike_inverts_ev_labels(session) -> None:
     # peak you cannot sell into is not a peak. Spot-derived labels
     # are unchanged (confirmation keys off all rows regardless of
     # depth); EV-derived labels invert.
+    #
+    # exit_window_feasible_s02 inverts too, and that is pinned
+    # deliberately (integration ruling, STATE.md gates stage): the
+    # exit window is judged at each size's executable-peak row, and
+    # at f=0.02 the thin spike row still wins the argmax (fill 1.0
+    # vs a flat row's 0.9804) — where the depth leg (D >= 50% of the
+    # episode's peak depth) fails, $2k < $50k. At f=0.10 the spike's
+    # fill (0.333) loses to the flat rows (0.909), the peak row is a
+    # deep row, and the verdict stays "1". The original expectation
+    # ("1" for s02) assumed the constant-depth leg claim in
+    # _seed_fixture's docstring, which the depth override voids;
+    # production (seed writer and seam alike) computes "0".
     prices = _prices_from_anchors(
         [(0, 1.0), (55, 1.0), (60, 2.0), (65, 1.0), (1440, 1.0)],
         end_min=1440,
@@ -503,7 +665,7 @@ def test_fixture_5b_thin_depth_spike_inverts_ev_labels(session) -> None:
                 "executable_peak_gain_s25": -0.200000,
                 "harvest_window_start_hours": 0.083333,
                 "second_leg": "0",
-                "exit_window_feasible_s02": "1",
+                "exit_window_feasible_s02": "0",
                 "exit_window_feasible_s10": "1",
                 "exit_window_feasible_s25": "0",
             }
