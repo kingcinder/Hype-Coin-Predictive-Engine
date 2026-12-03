@@ -749,6 +749,11 @@ class Settings(BaseSettings):
     model_version: str = "mvp-rules-v1"
     fingerprint_model_version: str = "cooccurrence-v1"
     forecast_model_version: str = "gbm-hist-v1"
+    # Event-based redesign: rows written under this version are denominated
+    # over the event censoring cap (p_event / p_collapse_event columns on
+    # forecasts), not the 24h forward window. Kept separate from
+    # forecast_model_version so v1 rows stay readable as 24h-denominated.
+    forecast_event_model_version: str = "gbm-hist-v2-event"
     lifecycle_model_version: str = "lifecycle-rules-v1"
     # Where trained forecast model artifacts are persisted. Containerized
     # deployments override this to a path inside the data volume so models

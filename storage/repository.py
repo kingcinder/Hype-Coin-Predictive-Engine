@@ -676,6 +676,88 @@ def upsert_forecast(
     return row
 
 
+def upsert_event_forecast(
+    session: Session,
+    *,
+    asset_id: int,
+    decision_ts: datetime,
+    p_event: float,
+    p_collapse_event: float,
+    expected_hours_to_peak: float | None,
+    expected_hours_to_collapse: float | None,
+    expected_peak_gain_pct: float | None,
+    event_cap_hours: float,
+    calibration_bucket: str | None,
+    calibrated: bool,
+    details: dict[str, Any],
+    model_version: str,
+) -> models.Forecast:
+    """Write an event-denominated forecast row (event-based redesign).
+
+    The probabilities are denominated over the censoring cap
+    ``event_cap_hours`` (hours from ``decision_ts``), NOT the 24h forward
+    window: ``p_event`` is P(qualifying ignition event within the cap) and
+    ``p_collapse_event`` is P(collapse event within the cap).
+    ``expected_hours_to_peak`` / ``expected_hours_to_collapse`` are uncapped
+    event times (same columns the v1 writer uses, wider range). The row is
+    stamped in ``details`` with ``horizon_semantics="event_cap"`` and
+    ``event_cap_hours`` so its denomination is self-describing alongside
+    ``model_version``.
+
+    The legacy NOT NULL columns ``p_ignition_24h`` / ``p_collapse_24h`` are
+    mirrored with the event probabilities to satisfy the constraint; on an
+    event row those columns are cap-denominated and must never be read as
+    24h probabilities — v2-aware readers use ``p_event`` /
+    ``p_collapse_event`` and key denomination off ``model_version``.
+    """
+    stamped_details = {
+        **details,
+        "horizon_semantics": "event_cap",
+        "event_cap_hours": event_cap_hours,
+    }
+    row = session.scalar(
+        select(models.Forecast).where(
+            models.Forecast.asset_id == asset_id,
+            models.Forecast.decision_ts == decision_ts,
+            models.Forecast.model_version == model_version,
+        )
+    )
+    if row:
+        row.p_ignition_24h = p_event
+        row.p_collapse_24h = p_collapse_event
+        row.p_event = p_event
+        row.p_collapse_event = p_collapse_event
+        row.expected_hours_to_peak = expected_hours_to_peak
+        row.expected_hours_to_collapse = expected_hours_to_collapse
+        row.expected_peak_gain_pct = expected_peak_gain_pct
+        row.event_cap_hours = event_cap_hours
+        row.calibration_bucket = calibration_bucket
+        row.calibrated = calibrated
+        row.details = stamped_details
+        row.observed_at = utc_now()
+        return row
+    row = models.Forecast(
+        asset_id=asset_id,
+        decision_ts=decision_ts,
+        observed_at=utc_now(),
+        p_ignition_24h=p_event,
+        p_collapse_24h=p_collapse_event,
+        p_event=p_event,
+        p_collapse_event=p_collapse_event,
+        expected_hours_to_peak=expected_hours_to_peak,
+        expected_hours_to_collapse=expected_hours_to_collapse,
+        expected_peak_gain_pct=expected_peak_gain_pct,
+        event_cap_hours=event_cap_hours,
+        calibration_bucket=calibration_bucket,
+        calibrated=calibrated,
+        details=stamped_details,
+        model_version=model_version,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
 def queued_write[T](fn: Callable[[Session], T], *, timeout: float | None = None) -> T:
     """Run ``fn(session)`` as one serialized write transaction on the writer thread.
 
