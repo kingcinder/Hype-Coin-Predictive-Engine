@@ -663,6 +663,34 @@ or `STATE.md` existed before 2026-09-09.
   arbitration and no longer exists under that nodeid —
   verified directly.) Stages 5–7 proceed on this verdict.
 
+- **STAGE 5 — PUSH DONE (2026-12-02).** Local main's
+  inventory re-verified before touching anything: exactly
+  the seven named modified files (the five VPS-matching
+  live fixes + `ops/notifier.py` / `tests/test_notifier.py`,
+  the stopped backport) + untracked `backup_db.py`; main
+  (575cef3) an ancestor of `event/integration`. Stash →
+  fast-forward main to ee6f5d2 → pop: the pop auto-merged
+  the local edits onto the new base with no conflicts, and
+  the post-pop status matches the pre-merge inventory
+  exactly (same seven files, all unstaged; the backport
+  pair was never staged or committed). One environmental
+  repair en route: the push first failed on SSH host-key
+  verification — a VM replacement had emptied `/root/.ssh`
+  (ssh resolves its config there, not `$HOME/.ssh`); the
+  documented remedy (re-copy config + keys from
+  `/home/hatch/.ssh`) restored it, and the accepted host
+  key matches GitHub's published fingerprint. Push:
+  `575cef3..ee6f5d2 main -> main`. Remote tip verified by
+  TWO INDEPENDENT READS, both
+  `ee6f5d2537f2186ea02b6c6830bde3ef33f42f80`: (1)
+  `git ls-remote origin refs/heads/main` over SSH;
+  (2) the GitHub API (`list_commits` on main, newest
+  first) via the connector. Stage verdicts from here are
+  recorded on `event/integration`; main will be
+  fast-forwarded to the final integration tip and pushed
+  once more at the end so the repo ledger carries the
+  complete record (docs-only delta).
+
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 
 - **12a gate instrument landed:** `scripts/case_control_smart_money.py`
