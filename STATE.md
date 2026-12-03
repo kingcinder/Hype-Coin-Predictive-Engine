@@ -281,16 +281,45 @@ or `STATE.md` existed before 2026-09-09.
   the observed span; the pre-gap span still earns; the full-cap
   span still fails) and renamed accordingly; the fixture's event
   tests were untouched and stayed green (positives ungated).
-- **S08 pre-merge gate — PARTIAL (running).** mypy on S08's
-  forecast/engine.py: clean. tests/test_forecast_inference.py on
-  the S08 branch: GREEN (EXIT=0). tests/test_forecast.py (30 tests)
-  was environment-killed twice (VM restarts at ~98m and ~115m;
-  11 tests in, zero failures, on the second kill) and is being
-  re-run in chunks on the fresh box: the two shared-debt tests
-  first (test_forecast_engine_trains_and_predicts_collapse,
-  test_phase_conditioned_hazards — both live in this file), then
-  the remaining 28 deselected. S08 does not merge until every
-  chunk is green.
+- **S08 engine fits MERGED — pre-merge gate FULLY GREEN.**
+  mypy clean; test_forecast_inference.py EXIT=0;
+  test_forecast.py 30/30 on the branch, including both
+  long-standing shared-debt tests. The phase test's apparent
+  hangs were diagnosed with faulthandler stack dumps: it was
+  progressing through _train's sequential sklearn fits
+  (initial fits → cross-fitted calibration fits), never stuck —
+  every kill was fleet contention / VM restarts on this shared
+  box (corroborated by S11's verification, whose test_forecast.py
+  chunks completed in as little as 17s uncontended). The debt
+  both S07 and S08 flagged is CLOSED.
+- **S11 schema MERGED + ADJUDICATED** (`event/s11-schema` @
+  44a11f9; merge + integration-resolution commit). The 0044
+  collision resolved by FIELD COVERAGE: the foundation's
+  0044_forecast_event_columns already carried p_event +
+  expected_peak_gain_pct; S11 carried two fields beyond it —
+  p_collapse_event and event_cap_hours — so S11's migration was
+  renumbered to **0045_forecast_event_fields** (down_revision =
+  0044_forecast_event_columns) adding exactly that delta, and its
+  migration test was adapted to seed the post-0044 state and pin
+  that 0045's downgrade drops only its own delta. The clean
+  auto-merge had silently DUPLICATED declarations (the trap in
+  every clean merge of additive blocks): forecast_event_model_
+  version twice in config (foundation's, beside the cap setting,
+  kept) and p_event / expected_peak_gain_pct twice in the
+  Forecast model — deduped to single declarations carrying S11's
+  fuller denomination comment. S11's writer-side repository
+  addition, `upsert_event_forecast`, is ADOPTED as the canonical
+  event writer and the foundation event_engine is rewired to it:
+  its lookup key is identical to upsert_forecast's, it mirrors
+  the event probabilities into the NOT NULL legacy columns
+  exactly as the engine already did by hand, and it additionally
+  fills the p_collapse_event / event_cap_hours columns (making
+  S19's attribute-first extract_p_collapse read live) and stamps
+  details with horizon_semantics/event_cap_hours. Rounding stays
+  at the engine's call site, so stored values are unchanged apart
+  from the two new columns and the two details keys. S12's
+  integration must still collapse any writer it brings against
+  this one — one live event writer at a time.
 
 ## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
 

@@ -732,31 +732,28 @@ class Forecast(Base):
     p_collapse_24h: Mapped[float] = mapped_column(Float, nullable=False)
     expected_hours_to_peak: Mapped[float | None] = mapped_column(Float)
     expected_hours_to_collapse: Mapped[float | None] = mapped_column(Float)
-    # Event-based (v2) outputs, migration 0044: probability that the asset
-    # makes a qualifying rise within the event cap, and the regressor's
-    # expected peak gain for that event. Nullable — v1 rows leave them None.
-    p_event: Mapped[float | None] = mapped_column(Float)
-    expected_peak_gain_pct: Mapped[float | None] = mapped_column(Float)
-    calibration_bucket: Mapped[str | None] = mapped_column(String(32))
-    calibrated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
-    model_version: Mapped[str] = mapped_column(String(128), nullable=False)
-    # Event-denominated fields (migration 0044; event-based redesign).
-    # Populated ONLY on rows whose model_version is an event model
-    # (Settings.forecast_event_model_version, "gbm-hist-v2-event"); NULL on
-    # every legacy gbm-hist-v1 row, whose probabilities stay 24h-denominated
-    # in p_ignition_24h / p_collapse_24h. On event rows the probabilities are
-    # denominated over the censoring cap recorded in event_cap_hours (hours),
-    # expected_hours_to_peak / expected_hours_to_collapse carry uncapped
-    # event times (range up to the cap, not 24), and details carries
-    # "horizon_semantics": "event_cap" plus "event_cap_hours". Readers must
-    # key denomination off model_version — never read an event row's legacy
-    # columns as 24h probabilities (the event writer mirrors the event
-    # probabilities there only to satisfy their NOT NULL constraint).
+    # Event-denominated fields (migrations 0044 + 0045; event-based
+    # redesign). Populated ONLY on rows whose model_version is an event
+    # model (Settings.forecast_event_model_version, "gbm-hist-v2-event");
+    # NULL on every legacy gbm-hist-v1 row, whose probabilities stay
+    # 24h-denominated in p_ignition_24h / p_collapse_24h. On event rows
+    # the probabilities are denominated over the censoring cap recorded
+    # in event_cap_hours (hours), expected_hours_to_peak /
+    # expected_hours_to_collapse carry uncapped event times (range up
+    # to the cap, not 24), and details carries
+    # "horizon_semantics": "event_cap" plus "event_cap_hours". Readers
+    # must key denomination off model_version — never read an event
+    # row's legacy columns as 24h probabilities (the event writer
+    # mirrors the event probabilities there only to satisfy their NOT
+    # NULL constraint).
     p_event: Mapped[float | None] = mapped_column(Float)
     p_collapse_event: Mapped[float | None] = mapped_column(Float)
     expected_peak_gain_pct: Mapped[float | None] = mapped_column(Float)
     event_cap_hours: Mapped[float | None] = mapped_column(Float)
+    calibration_bucket: Mapped[str | None] = mapped_column(String(32))
+    calibrated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    model_version: Mapped[str] = mapped_column(String(128), nullable=False)
 
 
 class NarrativeCluster(Base):

@@ -1,10 +1,14 @@
-"""Migration 0044: add event-denominated columns to forecasts.
+"""Migration 0045: add the remaining event-denominated columns to forecasts.
 
-Upgrade adds four nullable Float columns (p_event, p_collapse_event,
-expected_peak_gain_pct, event_cap_hours); pre-existing gbm-hist-v1 rows
-keep their data and read NULL in the new columns; downgrade drops the
-columns; both directions are idempotent. The table is seeded with only
-the pre-0044 columns, mirroring the 0040 test pattern.
+Renumbered at integration (authored as a rival 0044 on the S11
+branch; the foundation's 0044_forecast_event_columns was already the
+integrated head). The seeded table therefore starts at the
+post-0044 state — ``p_event`` and ``expected_peak_gain_pct`` already
+present — and this migration adds only its delta:
+``p_collapse_event`` and ``event_cap_hours``, both nullable Float.
+Pre-existing gbm-hist-v1 rows keep their data and read NULL in the
+new columns; downgrade drops only the delta (0044's columns stay);
+both directions are idempotent.
 """
 
 from __future__ import annotations
@@ -17,8 +21,9 @@ from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import create_engine
 
-REVISION = "0044_forecast_event_fields"
-NEW_COLUMNS = {"p_event", "p_collapse_event", "expected_peak_gain_pct", "event_cap_hours"}
+REVISION = "0045_forecast_event_fields"
+NEW_COLUMNS = {"p_collapse_event", "event_cap_hours"}
+FOUNDATION_COLUMNS = {"p_event", "expected_peak_gain_pct"}
 
 
 def _load_migration():
@@ -42,6 +47,9 @@ def _seeded_engine():
         sa.Column("calibrated", sa.Boolean, nullable=False),
         sa.Column("details", sa.JSON, nullable=False),
         sa.Column("model_version", sa.String(128), nullable=False),
+        # Post-0044 state: the foundation's event columns already exist.
+        sa.Column("p_event", sa.Float, nullable=True),
+        sa.Column("expected_peak_gain_pct", sa.Float, nullable=True),
     )
     engine = create_engine("sqlite://")
     metadata.create_all(engine)
@@ -72,11 +80,12 @@ def _columns(engine):
         return {c["name"]: c for c in sa.inspect(conn).get_columns("forecasts")}
 
 
-def test_migration_0044_adds_nullable_event_columns() -> None:
+def test_migration_0045_adds_nullable_event_columns() -> None:
     migration = _load_migration()
     assert migration.revision == REVISION
-    assert migration.down_revision == "0043_features_retention_runs"
+    assert migration.down_revision == "0044_forecast_event_columns"
     engine = _seeded_engine()
+    assert FOUNDATION_COLUMNS <= set(_columns(engine))
     assert not (NEW_COLUMNS & set(_columns(engine)))
     conn = _run_with_context(engine, migration.upgrade)
     conn.close()
@@ -86,7 +95,7 @@ def test_migration_0044_adds_nullable_event_columns() -> None:
         assert columns[name]["nullable"] is True
 
 
-def test_migration_0044_preserves_v1_rows() -> None:
+def test_migration_0045_preserves_v1_rows() -> None:
     migration = _load_migration()
     engine = _seeded_engine()
     conn = _run_with_context(engine, migration.upgrade)
@@ -102,14 +111,14 @@ def test_migration_0044_preserves_v1_rows() -> None:
     assert row.p_ignition_24h == 0.31
     assert row.p_collapse_24h == 0.12
     assert row.model_version == "gbm-hist-v1"
-    # Legacy rows are not event-denominated: every new field stays NULL.
+    # Legacy rows are not event-denominated: every event field stays NULL.
     assert row.p_event is None
     assert row.p_collapse_event is None
     assert row.expected_peak_gain_pct is None
     assert row.event_cap_hours is None
 
 
-def test_migration_0044_is_idempotent_and_reversible() -> None:
+def test_migration_0045_is_idempotent_and_reversible() -> None:
     migration = _load_migration()
     engine = _seeded_engine()
     conn = _run_with_context(engine, migration.upgrade)
@@ -119,7 +128,10 @@ def test_migration_0044_is_idempotent_and_reversible() -> None:
     assert NEW_COLUMNS <= set(_columns(engine))
     conn = _run_with_context(engine, migration.downgrade)
     conn.close()
-    assert not (NEW_COLUMNS & set(_columns(engine)))
+    columns = _columns(engine)
+    assert not (NEW_COLUMNS & set(columns))
+    # Downgrade drops only 0045's delta — 0044's columns remain.
+    assert FOUNDATION_COLUMNS <= set(columns)
     with engine.connect() as conn:
         count = conn.execute(sa.text("SELECT COUNT(*) FROM forecasts")).scalar_one()
     assert count == 1

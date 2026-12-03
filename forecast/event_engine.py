@@ -21,9 +21,11 @@ Design choices where the doc left freedom:
   skipped entirely rather than fabricating a number. Nullable outputs
   (``expected_hours_to_peak``, ``expected_peak_gain_pct``) are written
   as ``None`` when their regressor is ``None``.
-- **New columns:** ``storage.repository.upsert_forecast`` predates the
-  0044 columns and does not accept them, so ``p_event`` and
-  ``expected_peak_gain_pct`` are set on the ORM row it returns.
+- **Writer:** rows are written through
+  ``storage.repository.upsert_event_forecast`` (S11, adopted at
+  integration), which fills the event columns (0044 + 0045) directly,
+  mirrors the event probabilities into the NOT NULL legacy columns,
+  and stamps details with the row's denomination.
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ from forecast.engine import (
     _widen_probability,
 )
 from storage import models
-from storage.repository import record_health, upsert_forecast
+from storage.repository import record_health, upsert_event_forecast
 
 log = get_logger(__name__)
 
@@ -99,9 +101,7 @@ def _research_priority_event(
         from scoring.formulas import research_priority_event
     except ImportError:
         return None
-    return float(
-        research_priority_event(p_event, expected_peak_gain_pct, expected_hours_to_peak)
-    )
+    return float(research_priority_event(p_event, expected_peak_gain_pct, expected_hours_to_peak))
 
 
 @dataclass(frozen=True)
@@ -125,9 +125,7 @@ class EventSample:
         """
         if self.occurred == 1:
             spans = [
-                value
-                for value in (self.hours_to_peak, self.hours_to_trough)
-                if value is not None
+                value for value in (self.hours_to_peak, self.hours_to_trough) if value is not None
             ]
             if spans:
                 return max(spans)
@@ -291,9 +289,7 @@ class EventForecastEngine:
                     hours_to_peak=_float(values, LABEL_EVENT_HOURS_TO_PEAK),
                     peak_gain_pct=_float(values, LABEL_EVENT_PEAK_GAIN_PCT),
                     hours_to_trough=_float(values, LABEL_EVENT_HOURS_TO_TROUGH),
-                    forward_max_drawdown_pct=_float(
-                        values, LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT
-                    ),
+                    forward_max_drawdown_pct=_float(values, LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT),
                 )
             )
         return samples, censored
@@ -466,9 +462,7 @@ class EventForecastEngine:
             actual_gain = np.array([test[i].peak_gain_pct or 0.0 for i in test_gain_idx])
             metrics["peak_gain_mae"] = float(np.mean(np.abs(predicted_gain - actual_gain)))
         self._last_metrics = dict(metrics)
-        self._persist_metrics(
-            session, samples=samples, decision_ts=decision_ts, metrics=metrics
-        )
+        self._persist_metrics(session, samples=samples, decision_ts=decision_ts, metrics=metrics)
         return EventModel(
             event_classifier=event_classifier,
             event_calibrator=event_calibrator,
@@ -557,12 +551,7 @@ class EventForecastEngine:
             if not features:
                 continue
             row = np.array(
-                [
-                    [
-                        features.get(name, _feature_default(name))
-                        for name in FORECAST_FEATURE_NAMES
-                    ]
-                ],
+                [[features.get(name, _feature_default(name)) for name in FORECAST_FEATURE_NAMES]],
                 dtype=float,
             )
             p_event = self._probability(model.event_classifier, model.event_calibrator, row)
@@ -582,16 +571,20 @@ class EventForecastEngine:
                 else None
             )
             bucket = f"{int(p_collapse_cap * 10) * 10}-{int(p_collapse_cap * 10) * 10 + 10}%"
-            forecast = upsert_forecast(
+            forecast = upsert_event_forecast(
                 session,
                 asset_id=int(asset_id),
                 decision_ts=decision_ts,
-                p_ignition_24h=round(p_event, 4),
-                p_collapse_24h=round(p_collapse_cap, 4),
+                p_event=round(p_event, 4),
+                p_collapse_event=round(p_collapse_cap, 4),
                 expected_hours_to_peak=(
                     round(expected_hours, 2) if expected_hours is not None else None
                 ),
                 expected_hours_to_collapse=None,
+                expected_peak_gain_pct=(
+                    round(expected_gain, 6) if expected_gain is not None else None
+                ),
+                event_cap_hours=cap,
                 calibration_bucket=bucket,
                 calibrated=model.calibrated,
                 details={
@@ -607,11 +600,6 @@ class EventForecastEngine:
                     "source_features_ts": latest_ts.isoformat(),
                 },
                 model_version=version,
-            )
-            # upsert_forecast predates the 0044 columns; set them on the row.
-            forecast.p_event = round(p_event, 4)
-            forecast.expected_peak_gain_pct = (
-                round(expected_gain, 6) if expected_gain is not None else None
             )
             output.append(forecast)
         session.flush()
