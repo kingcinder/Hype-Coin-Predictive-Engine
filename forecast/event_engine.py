@@ -21,6 +21,15 @@ Design choices where the doc left freedom:
   skipped entirely rather than fabricating a number. Nullable outputs
   (``expected_hours_to_peak``, ``expected_peak_gain_pct``) are written
   as ``None`` when their regressor is ``None``.
+- **Censoring-honest training (Track B):** a censored point observed
+  for span S with no event is a negative for the span actually
+  observed, not an unknown until the cap. Eligible censored points
+  (dense-span causes only) mint denominated negatives at span tiers
+  (``SPAN_TIERS_HOURS``); training denominates at the largest tier
+  where both classes honestly exist (cap first), positives are
+  re-denominated at that same tier, and forecast rows are stamped
+  with the training horizon as their denomination. See
+  ``docs/track-b-censoring-design.md`` / the Track B design note.
 - **Writer:** rows are written through
   ``storage.repository.upsert_event_forecast`` (S11, adopted at
   integration), which fills the event columns (0044 + 0045) directly,
@@ -31,7 +40,7 @@ Design choices where the doc left freedom:
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -64,6 +73,7 @@ LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT = "event_forward_max_drawdown_pct"
 LABEL_EVENT_COMPLETE = "event_complete"
 LABEL_EVENT_CENSORED = "event_censored"
 LABEL_EVENT_CENSORING_CAUSE = "event_censoring_cause"
+LABEL_EVENT_OBSERVED_SPAN_HOURS = "event_observed_span_hours"
 
 _EVENT_LABEL_TYPES = (
     LABEL_EVENT_OCCURRED,
@@ -74,7 +84,37 @@ _EVENT_LABEL_TYPES = (
     LABEL_EVENT_COMPLETE,
     LABEL_EVENT_CENSORED,
     LABEL_EVENT_CENSORING_CAUSE,
+    LABEL_EVENT_OBSERVED_SPAN_HOURS,
 )
+
+#: Span tiers (hours) for denominated negatives (Track B). A censored
+#: point observed for span S is a negative denominated at the largest
+#: tier <= S — never at a span it was not observed over. The ladder
+#: mirrors the hazard model's widening bins (hourly days, then
+#: 6-hourly weeks) coarsened to training denominations, and ends at
+#: the cap: a cap-complete pool denominates at the cap exactly as the
+#: pre-Track-B engine did.
+SPAN_TIERS_HOURS: tuple[float, ...] = (24.0, 72.0, 168.0, 336.0, 672.0, 1008.0)
+
+#: Censoring causes whose points may mint denominated negatives. Both
+#: certify (per ``forecast.labels._event_censoring_cause``) that the
+#: observed span was dense enough to rule an event in or out over
+#: that span and that no qualifying rise was observed.
+#: ``censored_thin_evidence`` points failed that density judgement and
+#: ``censored_unconfirmed_peak`` points DID see a qualifying rise —
+#: neither may claim a negative at any span.
+DENOMINATED_NEGATIVE_CAUSES = frozenset({"censored_cap_not_reached", "censored_history_ended"})
+
+
+def span_tier_hours(observed_span_hours: float, cap_hours: float) -> float | None:
+    """The denomination tier a span earns: largest tier <= span, or
+    ``None`` when the span does not reach the smallest tier (24h)."""
+    tier: float | None = None
+    for candidate in SPAN_TIERS_HOURS:
+        if candidate <= observed_span_hours and candidate <= cap_hours:
+            tier = candidate
+    return tier
+
 
 #: Census bucket for a censored point whose emitter row carries no
 #: ``event_censoring_cause`` (pre-adoption labels, or a cause the
@@ -121,6 +161,18 @@ class EventSample:
     peak_gain_pct: float | None
     hours_to_trough: float | None
     forward_max_drawdown_pct: float | None
+    #: Hours the point was actually observed over (censored points
+    #: only; ``None`` on completed points, whose span is the cap or
+    #: their event resolution by definition).
+    observed_span_hours: float | None = None
+    #: True when this sample is a censored point minted as a negative
+    #: denominated at ``negative_tier_hours`` (Track B).
+    denominated_negative: bool = False
+    #: The span tier this denominated negative is denominated at.
+    negative_tier_hours: float | None = None
+    #: The training horizon this sample was re-denominated at during
+    #: horizon selection (set via ``dataclasses.replace`` in ``run``).
+    horizon_hours: float | None = None
 
     def resolution_hours(self, cap_hours: float) -> float:
         """Hours from ``ts`` until this sample's outcome was fully known.
@@ -128,8 +180,13 @@ class EventSample:
         For a completed event the outcome is known once the later of the
         peak / trough timestamps has passed; when either is missing the
         conservative answer is the full span to the cap. A completed
-        no-event point is only known at the cap by definition.
+        no-event point is only known at the cap by definition. A
+        denominated negative's outcome (no event through its observed
+        span) was known when that span ended — its own span, not the
+        cap, is its resolution time.
         """
+        if self.denominated_negative and self.observed_span_hours is not None:
+            return self.observed_span_hours
         if self.occurred == 1:
             spans = [
                 value for value in (self.hours_to_peak, self.hours_to_trough) if value is not None
@@ -137,6 +194,25 @@ class EventSample:
             if spans:
                 return max(spans)
         return cap_hours
+
+    def occurred_at(self, horizon_hours: float, cap_hours: float) -> int | None:
+        """This sample's binary target denominated at ``horizon_hours``,
+        or ``None`` when the sample cannot honestly be denominated there.
+
+        - denominated negative: 0 at any horizon <= its tier;
+        - completed no-event: 0 at every horizon <= the cap;
+        - completed event: 1 iff its peak arrived by the horizon, else
+          0 (the event had genuinely not occurred yet at the horizon);
+          an event without a peak time can only denominate at the cap.
+        """
+        if self.denominated_negative:
+            tier = self.negative_tier_hours
+            return 0 if tier is not None and horizon_hours <= tier else None
+        if self.occurred == 0:
+            return 0
+        if self.hours_to_peak is None:
+            return 1 if horizon_hours >= cap_hours else None
+        return 1 if self.hours_to_peak <= horizon_hours else 0
 
 
 @dataclass(frozen=True)
@@ -155,6 +231,10 @@ class EventAssembly:
     censored_by_cause: dict[str, int]
     resolved_missing_labels: int
     completed_missing_features: int
+    #: Censored points minted as denominated negatives (Track B).
+    #: These points are IN ``samples`` and NOT in ``censored`` — the
+    #: accounting identity above is preserved exactly.
+    denominated_negatives: int = 0
 
 
 @dataclass(frozen=True)
@@ -177,6 +257,44 @@ class EventForecastEngine:
         # static fit/calibration helpers); no v1 state is mutated.
         self._v1 = ForecastEngine()
         self._last_metrics: dict[str, float] = {}
+        self._training_horizon_hours: float | None = None
+
+    def _select_training(
+        self, pool: list[EventSample], min_samples: int
+    ) -> tuple[float, list[EventSample], tuple[list[EventSample], list[EventSample]]] | None:
+        """Pick the training denomination (Track B tiered-span design).
+
+        Tries span tiers from the cap downward: at each tier, every
+        pooled sample is re-denominated via ``occurred_at`` (samples
+        that cannot honestly denominate there drop out), and the tier
+        wins when the re-denominated set clears ``min_samples``, its
+        chronological split survives the purge, and the TRAIN side
+        carries both classes. The cap is tried first, so a
+        cap-complete pool trains exactly as the pre-Track-B engine
+        did; on live data whose spans are still short, the largest
+        honestly-supported shorter tier wins instead of no model.
+        """
+        cap = _event_cap_hours(self.settings)
+        tiers = sorted({tier for tier in SPAN_TIERS_HOURS if tier <= cap} | {cap}, reverse=True)
+        for horizon in tiers:
+            samples: list[EventSample] = []
+            for sample in pool:
+                occurred = sample.occurred_at(horizon, cap)
+                if occurred is None:
+                    continue
+                samples.append(replace(sample, occurred=occurred, horizon_hours=horizon))
+            if len(samples) < min_samples:
+                continue
+            if len({sample.occurred for sample in samples}) < 2:
+                continue
+            split = self._training_split(samples)
+            if split is None:
+                continue
+            train, _test = split
+            if len({sample.occurred for sample in train}) < 2:
+                continue
+            return horizon, samples, split
+        return None
 
     # ------------------------------------------------------------------- run
 
@@ -185,50 +303,46 @@ class EventForecastEngine:
         if not self.settings.forecast_enabled:
             return {"status": "disabled"}
         assembly = self._collect_event_samples(session, decision_ts)
-        samples = assembly.samples
+        pool = assembly.samples
         censored = assembly.censored
         census = {
             "censored_by_cause": assembly.censored_by_cause,
             "resolved_missing_labels": assembly.resolved_missing_labels,
             "completed_missing_features": assembly.completed_missing_features,
+            "denominated_negatives": assembly.denominated_negatives,
         }
-        events = sum(sample.occurred for sample in samples)
         min_samples = _event_min_samples(self.settings)
-        if len(samples) < min_samples:
+        selection = self._select_training(pool, min_samples)
+        if selection is None:
+            events = sum(sample.occurred for sample in pool)
             record_health(
                 session,
                 component=HEALTH_COMPONENT,
                 state="yellow",
                 message=(
-                    f"{len(samples)} completed event samples < min "
-                    f"{min_samples}; event model not trained "
-                    f"({censored} censored points excluded)"
+                    f"no span tier yields a trainable two-class event "
+                    f"sample set ({len(pool)} pooled samples, "
+                    f"{censored} censored points excluded)"
                 ),
             )
-            return {
+            # Preserve the historical verdict shape: a pool at/over the
+            # sample floor whose every denomination is single-class is
+            # the single-class refusal; below the floor it is plain
+            # insufficient data.
+            result: dict[str, Any] = {
                 "status": "insufficient_data",
-                "samples": len(samples),
+                "samples": len(pool),
                 "events": events,
                 "censored": censored,
                 **census,
                 "forecasts": 0,
             }
-        split = self._training_split(samples)
-        if split is None:
-            record_health(
-                session,
-                component=HEALTH_COMPONENT,
-                state="yellow",
-                message="event train/test split too small after purge; model not trained",
-            )
-            return {
-                "status": "insufficient_data",
-                "samples": len(samples),
-                "events": events,
-                "censored": censored,
-                **census,
-                "forecasts": 0,
-            }
+            if len(pool) >= min_samples:
+                result["reason"] = "single_class_event_target"
+            return result
+        horizon, samples, split = selection
+        self._training_horizon_hours = horizon
+        events = sum(sample.occurred for sample in samples)
         train, test = split
         model = self._train(session, train, test, samples, decision_ts, censored)
         if model.event_classifier is None:
@@ -263,8 +377,9 @@ class EventForecastEngine:
             component=HEALTH_COMPONENT,
             state="ok",
             message=(
-                f"{len(predicted)} event forecasts, {len(samples)} completed "
-                f"samples ({events} events, {censored} censored excluded)"
+                f"{len(predicted)} event forecasts, {len(samples)} samples "
+                f"denominated at {horizon:g}h ({events} events, "
+                f"{censored} censored excluded)"
             ),
         )
         return {
@@ -273,6 +388,10 @@ class EventForecastEngine:
             "events": events,
             "censored": censored,
             **census,
+            "training_horizon_hours": horizon,
+            "training_denominated_negatives": sum(
+                1 for sample in samples if sample.denominated_negative
+            ),
             "forecasts": len(predicted),
             "metrics": dict(self._last_metrics),
         }
@@ -280,11 +399,17 @@ class EventForecastEngine:
     # ---------------------------------------------------------------- dataset
 
     def _collect_event_samples(self, session: Session, decision_ts: datetime) -> EventAssembly:
-        """Completed event decision points only, with a full census.
+        """Training pool (completed points + denominated negatives),
+        with a full census.
 
-        A point becomes a sample iff it carries ``event_complete="1"`` and
-        an ``event_occurred`` value; censored points (``event_censored``
-        only) are excluded by construction. Nothing is dropped silently:
+        A completed point becomes a sample iff it carries
+        ``event_complete="1"`` and an ``event_occurred`` value. A
+        censored point becomes a sample only as a Track B denominated
+        negative: eligible cause, known observed span reaching a span
+        tier, and usable features (see the minting block below) — it
+        enters the pool denominated at its tier and is NOT counted as
+        censored. Every other censored point is excluded. Nothing is
+        dropped silently:
         censored points are counted BY CAUSE (the emitter's
         ``event_censoring_cause`` row is authoritative; a censored point
         without one lands in ``cause_unrecorded``), a completed point
@@ -297,6 +422,7 @@ class EventForecastEngine:
         completed_missing_features`` accounts for every bookkept point.
         """
         values_by_key: dict[tuple[int, datetime], dict[str, str]] = defaultdict(dict)
+        censored_observed_at: dict[tuple[int, datetime], datetime] = {}
         for label in session.scalars(
             select(models.Label).where(
                 models.Label.observed_at <= decision_ts,
@@ -305,21 +431,67 @@ class EventForecastEngine:
         ).all():
             key = (label.asset_id, ensure_utc(label.ts))
             values_by_key[key][label.label_type] = label.label_value
+            if label.label_type == LABEL_EVENT_CENSORED:
+                censored_observed_at[key] = ensure_utc(label.observed_at)
 
         def _float(values: dict[str, str], name: str) -> float | None:
             raw = values.get(name)
             return float(raw) if raw is not None else None
 
+        cap = _event_cap_hours(self.settings)
         samples: list[EventSample] = []
         censored = 0
         censored_by_cause: dict[str, int] = defaultdict(int)
         resolved_missing_labels = 0
         completed_missing_features = 0
+        denominated_negatives = 0
         for (asset_id, ts), values in sorted(values_by_key.items()):
             if values.get(LABEL_EVENT_CENSORED) == "1":
-                censored += 1
                 cause = values.get(LABEL_EVENT_CENSORING_CAUSE) or CAUSE_UNRECORDED
-                censored_by_cause[cause] += 1
+                # Track B minting: an eligible censored point (dense
+                # observed span, no qualifying rise — see
+                # DENOMINATED_NEGATIVE_CAUSES) with a known observed
+                # span reaching a span tier becomes a negative
+                # denominated at that tier. Span source, in order:
+                # the emitter's event_observed_span_hours row; else,
+                # for cap_not_reached only, the censored row's
+                # observed_at (that cause certifies prints reached
+                # the generation hour, so generation time minus ts IS
+                # the observed span). Any other point — thin evidence,
+                # unconfirmed peak, unknown cause, unknown span, span
+                # below the smallest tier, or no usable features —
+                # stays censored and is counted here, never minted.
+                span = _float(values, LABEL_EVENT_OBSERVED_SPAN_HOURS)
+                if span is None and cause == "censored_cap_not_reached":
+                    generated_at = censored_observed_at.get((asset_id, ts))
+                    if generated_at is not None:
+                        span = (generated_at - ts).total_seconds() / 3600.0
+                tier = (
+                    span_tier_hours(min(span, cap), cap)
+                    if span is not None and cause in DENOMINATED_NEGATIVE_CAUSES
+                    else None
+                )
+                features = self._v1._features_at(session, asset_id, ts) if tier else None
+                if tier is None or not features or span is None:
+                    censored += 1
+                    censored_by_cause[cause] += 1
+                    continue
+                denominated_negatives += 1
+                samples.append(
+                    EventSample(
+                        asset_id=asset_id,
+                        ts=ts,
+                        features=features,
+                        occurred=0,
+                        hours_to_peak=None,
+                        peak_gain_pct=None,
+                        hours_to_trough=None,
+                        forward_max_drawdown_pct=None,
+                        observed_span_hours=min(span, cap),
+                        denominated_negative=True,
+                        negative_tier_hours=tier,
+                    )
+                )
                 continue
             if values.get(LABEL_EVENT_COMPLETE) != "1":
                 continue
@@ -348,6 +520,7 @@ class EventForecastEngine:
             censored_by_cause=dict(sorted(censored_by_cause.items())),
             resolved_missing_labels=resolved_missing_labels,
             completed_missing_features=completed_missing_features,
+            denominated_negatives=denominated_negatives,
         )
 
     @staticmethod
@@ -488,6 +661,12 @@ class EventForecastEngine:
             "train_samples": float(len(train)),
             "test_samples": float(len(test)),
             "events": float(sum(sample.occurred for sample in samples)),
+            "training_horizon_hours": float(
+                self._training_horizon_hours or _event_cap_hours(self.settings)
+            ),
+            "denominated_negatives": float(
+                sum(1 for sample in samples if sample.denominated_negative)
+            ),
             "censored_samples": float(censored),
             "censored_share": float(censored / (censored + len(samples)))
             if (censored + len(samples))
@@ -600,6 +779,12 @@ class EventForecastEngine:
             .group_by(models.Feature.asset_id)
         ).all()
         cap = _event_cap_hours(self.settings)
+        # The row's denomination is the horizon the model actually
+        # trained at (Track B): p_event is P(event within that
+        # horizon), stamped via event_cap_hours + details so no
+        # consumer can read a 72h-trained probability as a 1008h one.
+        # At the cap this is exactly the pre-Track-B denomination.
+        horizon = self._training_horizon_hours or cap
         version = _event_model_version(self.settings)
         output: list[models.Forecast] = []
         for asset_id, latest_ts in latest_rows:
@@ -640,12 +825,14 @@ class EventForecastEngine:
                 expected_peak_gain_pct=(
                     round(expected_gain, 6) if expected_gain is not None else None
                 ),
-                event_cap_hours=cap,
+                event_cap_hours=horizon,
                 calibration_bucket=bucket,
                 calibrated=model.calibrated,
                 details={
                     "event_based": True,
                     "cap_hours": cap,
+                    "training_horizon_hours": horizon,
+                    "denomination_hours": horizon,
                     "p_event": round(p_event, 4),
                     "expected_peak_gain_pct": (
                         round(expected_gain, 6) if expected_gain is not None else None

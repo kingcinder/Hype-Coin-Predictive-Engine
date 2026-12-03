@@ -36,6 +36,7 @@ from forecast.labels import (
     LABEL_EVENT_FORWARD_MAX_DRAWDOWN,
     LABEL_EVENT_HOURS_TO_PEAK,
     LABEL_EVENT_HOURS_TO_TROUGH,
+    LABEL_EVENT_OBSERVED_SPAN_HOURS,
     LABEL_EVENT_OCCURRED,
     LABEL_EVENT_PEAK_BRACKET,
     LABEL_EVENT_PEAK_GAIN,
@@ -168,9 +169,15 @@ def _assert_censored_only(session, asset_id: int, counts: dict) -> None:
     for label_type in _COMPLETED_LABEL_TYPES:
         assert _label_value(session, asset_id, T0, label_type) is None, label_type
     rows = _label_rows(session, asset_id, T0)
+    # Track B added the observed-span row to the censored set: it
+    # records the span actually observed (the denomination a future
+    # negative may claim) and makes no outcome claim, so the
+    # censored-only contract — no completed-state label, above all no
+    # event_occurred="0" — is unchanged.
     assert sorted(row.label_type for row in rows) == [
         LABEL_EVENT_CENSORED,
         LABEL_EVENT_CENSORING_CAUSE,
+        LABEL_EVENT_OBSERVED_SPAN_HOURS,
     ]
     cause = _label_value(session, asset_id, T0, LABEL_EVENT_CENSORING_CAUSE)
     assert cause in _CENSORING_CAUSES
