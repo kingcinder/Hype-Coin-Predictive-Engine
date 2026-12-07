@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import monotonic
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -16,6 +17,19 @@ from storage import models
 from storage.repository import record_health
 
 log = get_logger(__name__)
+
+# Label sub-passes commit every this-many processed units (decision
+# points / rows) so no single label pass holds the SQLite write lock
+# for its whole duration (2026-12-07 forecast-pass stall fix — the
+# same internal batching generate_dense_labels already uses). Units
+# are independent per point/asset, and the pre-fix flow committed
+# partial label writes at the end of the forecast pass anyway, so
+# batch commits change no outcomes — only lock hold times.
+_LABEL_WRITE_BATCH_SIZE = 500
+
+# Same time bound as the prediction loops (forecast.engine): a batch
+# count alone does not cap the lock hold when a unit is slow.
+_LABEL_WRITE_MAX_HOLD_SECONDS = 10.0
 
 LABEL_IGNITION = "ignition"
 LABEL_COLLAPSE = "collapse"
@@ -351,6 +365,8 @@ class LabelEngine:
                 .distinct()
             ).all()
             window = timedelta(hours=self.settings.forecast_forward_hours)
+            processed = 0
+            last_commit = monotonic()
             for asset_id in asset_ids:
                 rows = point_in_time_market_rows(
                     session, asset_id=asset_id, decision_ts=decision_ts
@@ -360,6 +376,14 @@ class LabelEngine:
                     session, asset_id=asset_id, observed_by=decision_ts
                 )
                 for index, decision_row in enumerate(rows):
+                    processed += 1
+                    if (
+                        processed % _LABEL_WRITE_BATCH_SIZE == 0
+                        or monotonic() - last_commit >= _LABEL_WRITE_MAX_HOLD_SECONDS
+                    ):
+                        # Bounded write batches (see _LABEL_WRITE_BATCH_SIZE).
+                        session.commit()
+                        last_commit = monotonic()
                     decision = ensure_utc(decision_row.ts)
                     if decision + window > decision_ts:
                         continue
@@ -634,7 +658,17 @@ def seed_labels_at_feature_timestamps(
             ).distinct()
         ).all()
 
+        processed = 0
+        last_commit = monotonic()
         for asset_id_raw, feature_ts in feature_rows:
+            processed += 1
+            if (
+                processed % _LABEL_WRITE_BATCH_SIZE == 0
+                or monotonic() - last_commit >= _LABEL_WRITE_MAX_HOLD_SECONDS
+            ):
+                # Bounded write batches (see _LABEL_WRITE_BATCH_SIZE).
+                session.commit()
+                last_commit = monotonic()
             asset_id = int(asset_id_raw)
             # Strip timezone info for SQLite compatibility — SQLite stores naive
             # datetimes and comparing aware vs naive silently returns no results.
@@ -1100,7 +1134,17 @@ def generate_event_labels(
         select(models.Feature.asset_id, models.Feature.decision_ts).distinct()
     ).all()
 
+    processed = 0
+    last_commit = monotonic()
     for asset_id_raw, feature_ts in feature_rows:
+        processed += 1
+        if (
+            processed % _LABEL_WRITE_BATCH_SIZE == 0
+            or monotonic() - last_commit >= _LABEL_WRITE_MAX_HOLD_SECONDS
+        ):
+            # Bounded write batches (see _LABEL_WRITE_BATCH_SIZE).
+            session.commit()
+            last_commit = monotonic()
         asset_id = int(asset_id_raw)
         t0_utc = ensure_utc(feature_ts)
         t0_naive = t0_utc.replace(tzinfo=None)

@@ -42,6 +42,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Any
 
 import numpy as np
@@ -54,6 +55,8 @@ from common.config import Settings, get_settings
 from common.logging import get_logger
 from common.time import ensure_utc, utc_now
 from forecast.engine import (
+    _FORECAST_WRITE_BATCH_SIZE,
+    _FORECAST_WRITE_MAX_HOLD_SECONDS,
     FORECAST_FEATURE_NAMES,
     ForecastEngine,
     _feature_default,
@@ -303,6 +306,12 @@ class EventForecastEngine:
         if not self.settings.forecast_enabled:
             return {"status": "disabled"}
         assembly = self._collect_event_samples(session, decision_ts)
+        # Same transaction discipline as the v1 pass (2026-12-07 stall
+        # fix): assembly is read-only and the samples are plain
+        # dataclasses, so committing here closes the read snapshot and
+        # the selection / training compute below never sits inside an
+        # open write transaction.
+        session.commit()
         pool = assembly.samples
         censored = assembly.censored
         census = {
@@ -345,6 +354,10 @@ class EventForecastEngine:
         events = sum(sample.occurred for sample in samples)
         train, test = split
         model = self._train(session, train, test, samples, decision_ts, censored)
+        # _train's only writes are its closing metrics rows
+        # (_persist_metrics); commit them now so the prediction phase
+        # does not extend that write transaction across its whole loop.
+        session.commit()
         if model.event_classifier is None:
             record_health(
                 session,
@@ -787,7 +800,14 @@ class EventForecastEngine:
         horizon = self._training_horizon_hours or cap
         version = _event_model_version(self.settings)
         output: list[models.Forecast] = []
+        pending = 0
+        last_commit = monotonic()
         for asset_id, latest_ts in latest_rows:
+            if pending and monotonic() - last_commit >= _FORECAST_WRITE_MAX_HOLD_SECONDS:
+                # Time-bounded batch (see forecast.engine).
+                session.commit()
+                pending = 0
+                last_commit = monotonic()
             features = self._v1._features_at(session, int(asset_id), latest_ts)
             if not features:
                 continue
@@ -845,5 +865,13 @@ class EventForecastEngine:
                 model_version=version,
             )
             output.append(forecast)
+            pending += 1
+            if pending >= _FORECAST_WRITE_BATCH_SIZE:
+                # Bounded write batch: release the write lock mid-loop
+                # so other writers interleave instead of starving until
+                # the caller commits the whole prediction phase.
+                session.commit()
+                pending = 0
+                last_commit = monotonic()
         session.flush()
         return output

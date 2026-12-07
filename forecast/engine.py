@@ -4,6 +4,7 @@ import subprocess
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Any
 
 import numpy as np
@@ -73,6 +74,25 @@ VELOCITY_FEATURE_NAMES: tuple[str, ...] = (
     "github_star_velocity",
     "hf_download_velocity",
 )
+
+# Bounded write batch for the prediction loops. A forecast pass writes one
+# Forecast row per asset; committing every batch keeps each write
+# transaction short so the write-queue / ingestion writers interleave
+# between batches instead of starving at the busy timeout for the whole
+# pass (the write-lock monopoly diagnosed 2026-12-07: one session held a
+# single write transaction from the first label flush to the final commit,
+# across all training compute, and every other writer timed out for the
+# pass's full duration).
+_FORECAST_WRITE_BATCH_SIZE = 500
+
+# A batch count alone does not bound the lock hold when a single unit
+# is slow (live 2026-12-07: ~2 s per prediction for the feature-
+# contribution explanations, so 500 predictions held the write lock
+# ~17 min and system_health starved again). Prediction and label
+# loops therefore ALSO commit whenever this much wall time has passed
+# since the last commit, keeping every write transaction an order of
+# magnitude inside the 30 s busy timeout other writers run with.
+_FORECAST_WRITE_MAX_HOLD_SECONDS = 10.0
 
 # Numeric lifecycle_phase feature value -> phase slug for hazard conditioning.
 # Rank 5 covers the terminal exits (DEAD / RUGGED / SURVIVOR), which share the
@@ -402,6 +422,17 @@ class ForecastEngine:
         if not self.settings.forecast_enabled:
             return {"status": "disabled"}
         label_counts = LabelEngine().generate(session, decision_ts=decision_ts)
+        # Transaction discipline for the whole pass (2026-12-07 stall fix):
+        # each label sub-pass commits as its own short transaction, and the
+        # assembly / training compute below never sits inside an open write
+        # transaction. Previously every sub-pass only flushed, so the write
+        # transaction opened at the first flush stayed open across all
+        # compute until the caller's single final commit — monopolizing the
+        # SQLite write lock for the pass's full duration while every other
+        # writer (write queue, ingestion) starved at the busy timeout.
+        # Committed content is unchanged: the same rows the final commit
+        # used to land, landed at these boundaries instead.
+        session.commit()
         # Bootstrap labels at feature timestamps to bridge the gap between
         # when features are generated and when labels exist.  This is the
         # critical fix that unblocks ML training.
@@ -412,6 +443,7 @@ class ForecastEngine:
             label_counts["bootstrap_decision_points"] = bootstrap.get("decision_points", 0)
         except Exception:  # noqa: BLE001 - bootstrap labels are additive, never block training.
             pass
+        session.commit()
         # Also generate dense labels from interpolated market snapshots to
         # accelerate training data accumulation (unblocks the ML model faster).
         try:
@@ -423,6 +455,7 @@ class ForecastEngine:
             label_counts["total_decision_points"] = dense_counts.get("total_decision_points", 0)
         except Exception:  # noqa: BLE001 - dense labels are additive, never block training.
             pass
+        session.commit()
         # Event-based labels (additive, version-separated): decision points
         # resolved over the variable event horizon instead of the fixed 24h
         # window. Failure-isolated like the passes above; the generator is
@@ -434,7 +467,13 @@ class ForecastEngine:
             event_label_counts = generate_event_labels(session, decision_ts=decision_ts)
         except Exception:  # noqa: BLE001 - event labels are additive, never block training.
             pass
+        session.commit()
         samples = self._collect_samples(session, decision_ts)
+        # Assembly is read-only and the samples are plain dataclasses:
+        # committing here closes the read snapshot so the training compute
+        # below runs outside any transaction this session holds (WAL
+        # readers never block writers, and no write is pending).
+        session.commit()
         if len(samples) < self.settings.forecast_min_samples:
             record_health(
                 session,
@@ -452,6 +491,10 @@ class ForecastEngine:
                 **({"event_labels": event_label_counts} if event_label_counts is not None else {}),
             }
         model = self._train(session, samples, decision_ts)
+        # _train's only writes are its closing metrics rows
+        # (_persist_metrics); commit them now so the prediction phase does
+        # not extend that write transaction across its whole loop.
+        session.commit()
         if model is None:
             record_health(
                 session,
@@ -559,6 +602,10 @@ class ForecastEngine:
         }
         if event_label_counts is not None:
             result["event_labels"] = event_label_counts
+        # Close out this pass's own health writes before the event pass:
+        # its assembly + training compute must not sit inside the write
+        # transaction these record_health calls opened.
+        session.commit()
         # Event-based forecaster (additive, failure-isolated): trains on the
         # completed event labels generated above and writes v2-versioned
         # Forecast rows alongside the v1 rows from this run.
@@ -1434,7 +1481,14 @@ class ForecastEngine:
             .group_by(models.Feature.asset_id)
         ).all()
         output: list[models.Forecast] = []
+        pending = 0
+        last_commit = monotonic()
         for asset_id, latest_ts in latest_rows:
+            if pending and monotonic() - last_commit >= _FORECAST_WRITE_MAX_HOLD_SECONDS:
+                # Time-bounded batch (see _FORECAST_WRITE_MAX_HOLD_SECONDS).
+                session.commit()
+                pending = 0
+                last_commit = monotonic()
             features = self._features_at(session, int(asset_id), latest_ts)
             if not features:
                 continue
@@ -1493,4 +1547,12 @@ class ForecastEngine:
                 model_version=self.settings.forecast_model_version,
             )
             output.append(forecast)
+            pending += 1
+            if pending >= _FORECAST_WRITE_BATCH_SIZE:
+                # Bounded write batch: release the write lock mid-loop so
+                # other writers interleave instead of starving until the
+                # caller commits the whole prediction phase.
+                session.commit()
+                pending = 0
+                last_commit = monotonic()
         return output
