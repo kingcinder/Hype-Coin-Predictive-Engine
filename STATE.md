@@ -3075,3 +3075,85 @@ touched.
   the campaign loader/orchestrator are commit 94b827d on main
   (pushed from event/integration; remote tip verified by
   git ls-remote AND a fresh clone, both 94b827d).
+
+## Forecast write-stall FIX + DEPLOY + SWAP RETRY — 2026-12-07 (fix agent)
+
+### The fix (committed as b21e332, on main as 566ca56)
+- `forecast/engine.py`, `forecast/event_engine.py`, `forecast/labels.py`:
+  the single end-of-pass commit in `maybe_run_forecast` is replaced by
+  bounded commit boundaries inside the pass. Label sub-passes commit in
+  batches of 500 processed units AND at least every 10 s of wall time
+  (`_LABEL_WRITE_BATCH_SIZE`, `_LABEL_WRITE_MAX_HOLD_SECONDS`); assembly
+  and training compute run after a commit, never inside an open write
+  transaction; `_predict` in both engines commits every 500 appended
+  forecasts AND at least every 10 s (`_FORECAST_WRITE_BATCH_SIZE`,
+  `_FORECAST_WRITE_MAX_HOLD_SECONDS`). `record_health` plumbing
+  untouched. Semantics unchanged — only commit boundaries moved.
+- Proofs (in `tests/test_forecast_txn_boundaries.py` +
+  `tests/fixtures/forecast_pass_golden.json`): golden output-equivalence
+  against pre-fix code (labels 13,940; forecasts 16; backtest_results
+  30; health 7 — byte-identical modulo ids/timestamps/git_sha);
+  lock-interleave test (a second connection's `record_health` writes
+  land within the 30 s busy_timeout at every pass stage, incl. blocked
+  training); slow-prediction interleave test (2 s/asset inference still
+  interleaves via the 10 s time bound — this test fails on count-only
+  batching). Full gate green twice (ruff, format, mypy, import/dep/lock
+  checks, pytest).
+
+### Deploy + live proof on the OLD DB (2026-12-07, UTC)
+- Iteration 1 (count-only batching) deployed 12:03, service restarted
+  (MainPID 3343639; the restart killed the pass stalled since 07:36:38 —
+  expected and necessary). Labels interleaved cleanly 12:14–14:03 and
+  v1 training committed 14:04:05 (backtest_runs id 8), but v1 `_predict`
+  then held the write lock ~17 min per 500-batch (~2 s/asset × 10,463
+  assets): health froze at 14:04:05. Live proof FAILED on the
+  no-gap->2-min bar; root cause read off py-spy
+  (`_predict` → `_feature_contributions` → `predict_proba`).
+- Iteration 2 (added the 10 s wall-clock bound) gated green, deployed,
+  service restarted 15:13 (MainPID 3542184). The killed iteration-1
+  pass had by then committed 1,000 v1 forecasts (fc_max 14:51:32, past
+  the 2026-12-03 23:02:50 bar).
+- Event segment, standalone against the live old DB (4 attempts):
+  bounded batches committed 8,521 new gbm-hist-v2-event forecasts
+  (10,463 → 18,984) with health landing throughout, except during
+  episodes of an EXTERNAL write-lock holder (≥30 s holds at ~15:50,
+  16:22–16:27, ~16:29, ~16:47, ~17:20 UTC) that froze even the
+  service's own heartbeats (16:47:37–16:48:38) and killed attempts 1,
+  2 and 4 at single inserts. The holder is service-internal, episodic,
+  NOT in forecast/* (25 min of 1–2 s lock probes with no proof running
+  showed zero holds); attribution unproven. No standalone event run
+  reached completion.
+- Detached pre-fix test on the merged file (PID 3176052): log ends at
+  its 08:37:12 "first flush: write transaction now open"; the process
+  vanished without a completion record (merged-file WAL mtime 10:37).
+
+### Swap retry (2026-12-07 17:24 UTC) — FAILED on memory, rolled back
+- Guarded protocol followed: service stopped; merged file re-verified
+  features == 180,228,830; `serpent.db` → `serpent.db.pre-campaign-20261205`;
+  `serpent.db.campaign-merged-20261207` → `serpent.db`; service started
+  (MainPID 3666982).
+- The verification forecast pass ran 17:58–~22:45 with health writes
+  landing throughout and essentially zero lock failures: labels grew
+  3,046,741 → 9,947,779 (seed + dense + event labels, all committed in
+  batches — the txn fix held at merged scale).
+- The pass then died: kernel OOM-killed the service process
+  (anon-rss 9,656,596 kB of ~12 GB) in the sample-collection/training
+  stage immediately after the label phase; systemd auto-restarted
+  (NRestarts=2, new MainPID 3979034). No forecasts were written; the
+  pass cannot complete on the merged DB at this memory ceiling — a
+  merged-scale memory wall in sample assembly, NOT a lock problem and
+  NOT introduced by the txn fix.
+- Rollback executed per protocol: service stopped 23:1x; merged file
+  (now 56,373,628,928 B incl. the 6.9M new labels) renamed back to
+  `serpent.db.campaign-merged-20261207` (+wal/shm) and PRESERVED;
+  `serpent.db.pre-campaign-20261205` renamed back to live `serpent.db`;
+  service started (MainPID 4001375). Verified live on the old DB:
+  features 17,660,294; health_max fresh (23:14:46); snap_max
+  2026-12-07 23:00:00 and advancing; labels 2,766,351; forecasts
+  gbm-hist-v1 233,070 (max 2026-12-07 14:51:32), gbm-hist-v2-event
+  18,984 (max 2026-12-07 17:21:19).
+- Close-out items conditioned on swap success do NOT apply: nothing
+  was deleted (the pre-campaign file is the live DB again); no
+  post-swap census. The merged DB remains on the VPS awaiting a
+  memory fix (streaming/chunked sample assembly) or a bigger host
+  before any future swap retry.
