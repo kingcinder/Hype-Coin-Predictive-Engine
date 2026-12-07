@@ -5,7 +5,10 @@ Anything that offers a trading decision must say so explicitly, so this
 module derives two flags + reasons from the newest ``validation-*.json``
 report and the API surfaces them verbatim: ``entry_validated`` for the
 entry mission (catch new moons) and ``exit_validated`` for the exit
-mission (reap the harvest). Each keeps the old single gate's one
+mission (reap the harvest). Since amendment 2026-12-07 it also derives
+the EVENT mission's falsification-gate state from the same report's
+F1–F6 block (``event_validation_status``) — reported beside the 24h
+flags, never instead of them (validation-spec §6.2). Each keeps the old single gate's one
 property worth keeping — a strict beat on the live stratum / held-out
 episodes — applied to its own half of the mission. The retired
 single-flag gate is gone, not kept as a third read: a retired gate
@@ -265,14 +268,138 @@ def exit_validation_status(reports_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _load_newest_report(
+    reports_dir: Path | None,
+) -> tuple[Path | None, dict[str, Any] | None, str | None]:
+    """(path, report, problem) for the newest report by its own timestamp.
+
+    Same selection rule as the entry/exit gates: the report's own
+    ``generated_at_utc``, not the filename. ``problem`` is a
+    human-readable reason when no usable report exists.
+    """
+    directory = REPORTS_DIR if reports_dir is None else Path(reports_dir)
+    reports = sorted(directory.glob("validation-*.json"))
+    if not reports:
+        return None, None, "no validation report has been generated"
+    loaded: list[tuple[str, Path, dict[str, Any]]] = []
+    for path in reports:
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(report, dict):
+            loaded.append((str(report.get("generated_at_utc") or ""), path, report))
+    if not loaded:
+        name = reports[-1].name
+        return None, None, f"latest validation report is unreadable ({name})"
+    _, report_path, report = max(loaded, key=lambda item: item[0])
+    return report_path, report, None
+
+
+def event_validation_status(reports_dir: Path | None = None) -> dict[str, Any]:
+    """Return the event mission's falsification-gate state (spec §6.2).
+
+    The gate reads the newest report's ``falsification`` block — the
+    S16 F1–F6 bars the harness now grades on every run (amendment
+    2026-12-07: the bars are status gates, not report-only). States:
+
+    - ``falsified``: at least one bar FAILED at or above its verdict
+      floor. This is a verdict about the model, and it is the state
+      the event forecast engine surfaces as its run status.
+    - ``validated``: no bar failed and the §6.2 declaration holds
+      (entry: F1+F2+F3 cleared; exit: F6 cleared).
+    - ``not_yet_falsifiable``: no bar failed, but at least one is
+      still short of its floor — the reason names each bar's numeric
+      shortfall, per the spec's denominator rules (report n>=30,
+      verdict n>=100; a block over the censoring-share limit reports
+      its bars as not-yet, never as failed).
+    - ``unreported``: no report, an unreadable newest report, or a
+      report written before the gates were wired (no falsification
+      block). Unreported is NOT a pass: both validated flags read
+      False.
+
+    The event booleans are reported BESIDE the 24h entry/exit flags,
+    never instead of them (spec §6.2).
+    """
+    report_path, report, problem = _load_newest_report(reports_dir)
+    if report is None or report_path is None:
+        return {
+            "event_entry_validated": False,
+            "event_exit_validated": False,
+            "event_validation_state": "unreported",
+            "event_validation_report": None,
+            "event_validation_reason": problem or "no validation report has been generated",
+            "event_falsification": [],
+            "event_better_than_v1_baseline": False,
+            "event_declaration_note": "",
+        }
+    raw_bars = report.get("falsification")
+    if not isinstance(raw_bars, list) or not raw_bars:
+        return {
+            "event_entry_validated": False,
+            "event_exit_validated": False,
+            "event_validation_state": "unreported",
+            "event_validation_report": report_path.name,
+            "event_validation_reason": (
+                f"newest validation report ({report_path.name}) carries no "
+                "falsification block — it predates the F1–F6 status gates"
+            ),
+            "event_falsification": [],
+            "event_better_than_v1_baseline": False,
+            "event_declaration_note": "",
+        }
+    bars = [bar for bar in raw_bars if isinstance(bar, dict)]
+    entry_validated = bool(report.get("event_entry_validated"))
+    exit_validated = bool(report.get("event_exit_validated"))
+    better = bool(report.get("event_better_than_v1_baseline"))
+    note = str(report.get("event_declaration_note") or "")
+    failed = [bar for bar in bars if str(bar.get("status") or "") == "failed"]
+    if failed:
+        names = ", ".join(str(bar.get("bar") or "?") for bar in failed)
+        details = "; ".join(
+            f"{bar.get('bar')}: {bar.get('note') or bar.get('shortfall') or 'failed'}"
+            for bar in failed
+        )
+        state = "falsified"
+        reason = f"event model FALSIFIED by {names} ({report_path.name}): {details}"
+    elif entry_validated and exit_validated:
+        state = "validated"
+        reason = note or f"event model validated ({report_path.name})"
+    else:
+        pending = [bar for bar in bars if str(bar.get("status") or "") != "cleared"]
+        shortfalls = "; ".join(
+            f"{bar.get('bar')}: {bar.get('shortfall') or bar.get('note') or 'not cleared'}"
+            for bar in pending
+        )
+        state = "not_yet_falsifiable"
+        reason = (
+            f"event model not yet falsifiable ({report_path.name}): {shortfalls}"
+            if shortfalls
+            else f"event model not yet validated ({report_path.name})"
+        )
+    return {
+        "event_entry_validated": entry_validated,
+        "event_exit_validated": exit_validated,
+        "event_validation_state": state,
+        "event_validation_report": report_path.name,
+        "event_validation_reason": reason,
+        "event_falsification": bars,
+        "event_better_than_v1_baseline": better,
+        "event_declaration_note": note,
+    }
+
+
 def mission_validation_status(reports_dir: Path | None = None) -> dict[str, Any]:
-    """Merge of entry_validation_status + exit_validation_status.
+    """Merge of entry_validation_status + exit_validation_status +
+    event_validation_status.
 
     The retired single-flag keys are REMOVED, not renamed; consumers
     must read entry_validated / exit_validated and their
-    *_validation_reason strings.
+    *_validation_reason strings. The event keys are additive (spec
+    §6.2: reported beside the 24h gates, never instead of them).
     """
     return {
         **entry_validation_status(reports_dir),
         **exit_validation_status(reports_dir),
+        **event_validation_status(reports_dir),
     }

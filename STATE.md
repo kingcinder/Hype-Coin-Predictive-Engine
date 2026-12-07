@@ -3075,3 +3075,213 @@ touched.
   the campaign loader/orchestrator are commit 94b827d on main
   (pushed from event/integration; remote tip verified by
   git ls-remote AND a fresh clone, both 94b827d).
+
+## Amendments branch — falsification gates + gain-relative confirmation (2026-12-07)
+
+Branch `amendments/falsification-gates-gain-relative` off main tip
+7d55471, built in the dedicated worktree `~/workspace/hype-coin-amendments`
+(the merge worktree was dirty with live fixes; the event worktree's HEAD
+was main tip). Implements Dither's 2026-12-07 "all recommended" rulings
+(1) and (3). Ruling (2) — NO global log-scale reframe — changed nothing,
+per the ruling. NOT deployed, NOT merged: the parent sequences merge +
+deploy after the transaction-scoping fix lands. NOTHING on the VPS was
+touched.
+
+### (1) S16 F1–F6 falsification bars wired as status gates
+
+The S16 library (`validation/event_cells.py::grade_event_model`) was
+complete and tested but called by nothing in production. Wiring, at the
+smallest seams the module's own design offered:
+
+- `validation/harness.py` — three new loaders + a grading block in
+  `run_harness` placed immediately after the existing report-only
+  `event_forecast` block (which is unchanged and stays available):
+  - `load_event_entry_rows` builds `EventEntryRow`s for every persisted
+    v2 forecast point. Resolution states come from the S15 state machine
+    (`load_event_resolutions` — the grading authority per spec §2.1; its
+    peak confirmation is the label set's criterion), with the event
+    label set supplying states only for points the S15 universe (points
+    carrying a `forward_max_gain_pct` label) does not cover.
+    `research_priority` from the forecast's persisted details;
+    `volume_rank_value` = the point's `volume_acceleration` feature (the
+    F2 comparator, the same series `scripts/falsify_entry_rank.py` ranks
+    by); `phase_at_score` from the risk outcome at the same ts.
+    `leakage_excluded` is always False — a stated limitation in the
+    loader docstring: §1.4's exclusion is enforced at the engine's
+    per-sample training purge; per-forecast training manifests are not
+    persisted, so a grading loader cannot reconstruct them. Nothing is
+    silently dropped; denominators are the full eval tail.
+  - `load_event_paired_v1_rows` builds the §6.3 paired comparison: the
+    same decision points with the Score's `research_priority` (v1's live
+    ranking) swapped in, resolution/actuals identical by construction.
+  - `load_event_exit_rows` builds §4 episodes for resolved-event points
+    with the ExitRow replay machinery and cost basis (ReplayEntry entry
+    convention — first print after the decision, `simulate_buy`
+    impact-adjusted; `harvest_path` executable peak at the 0.10
+    reference fraction; `_entry_qty`/`_sell_proceeds`/`_gain`/
+    `_ladder_gain` from `trading/exit_policy`). The policy under test is
+    §4.1's predicted-peak exit (first print at/after
+    decision + expected_hours_to_peak), NOT the v1 ExitPolicy.
+    `hold_gain_pct` = net gain selling at the post-peak trough print;
+    None (exit-censored, §4 preamble) when no print follows the peak.
+    Points with no executable peak earn no episode — absence, never a
+    fabricated zero, mirroring `replay_exit_rows`.
+  - `run_harness` splits the grading rows by the SAME eval-tail cutoff
+    as every other block, calls `grade_event_model`, appends the
+    `entry_event`/`exit_event` cells, and stamps the report.
+- `validation/report.py` — `ValidationReport` gains `falsification`
+  (one dict per bar: status, deciding values + CIs, denominator,
+  shortfall), `event_entry_validated`, `event_exit_validated`,
+  `event_better_than_v1_baseline`, `event_declaration_note`,
+  `event_entry_summary`, `event_exit_summary` — all emitted in
+  `to_json()` (spec §8 report shape).
+- `validation/status.py` — new `event_validation_status()` reads the
+  newest report's falsification block into the gate states:
+  `falsified` (any bar failed → reason names the bars + deciding
+  values), `validated` (no failure + the §6.2 declaration holds),
+  `not_yet_falsifiable` (no failure; reason carries each pending bar's
+  numeric shortfall), `unreported` (no report / unreadable / a pre-gate
+  report with no falsification block — explicitly NOT a pass).
+  `mission_validation_status()` merges it BESIDE the 24h entry/exit
+  keys (spec §6.2: never instead of them), so the API surfaces it
+  verbatim with no route changes.
+- `forecast/event_engine.py` — the run's publishing path consults the
+  gate via `_falsification_gate()` (lazy import of
+  `validation.status`, broad-guarded: a reporting failure degrades the
+  gate to unread, never breaks a run). On `falsified`: the run dict's
+  status is `"falsified"` (not `"ok"`), the falsification rows ride in
+  the result, and `record_health` goes red naming the failed bars.
+  Forecasts are still written — they are data the next validation run
+  grades; the gate governs the model's reported status, not the data
+  pipeline. Any other gate state leaves the status untouched and is
+  echoed under the result's `"validation"` key, so the gate is never
+  silent. The insufficient-data paths are unchanged (they publish
+  nothing).
+
+Denominator rules are the spec's, enforced inside `grade_event_model`
+itself and now exercised end-to-end: report floor n≥30 (cells),
+verdict floor n≥100 (bars), censored share >50% of a block forces
+every verdict in it to insufficient_data / not-yet (the bars'
+`blocked` path) — a bar can only FAIL at or above its floor with the
+censoring guard clear.
+
+### (3) Gain-relative peak confirmation (event layer only)
+
+`forecast/labels.py::event_peak_confirmed` now takes the decision
+point's `entry_price` (its sole production caller,
+`generate_event_labels`, already had it) and measures both lines on
+the peak's GAIN over entry, reusing the same settings fractions:
+cross = entry + `harvest_collapse_drawdown_fraction` × (peak − entry)
+(half the rise given back at the default 0.50); recovery = entry +
+(1 − `harvest_collapse_recovery_fraction`) × (peak − entry). BOTH
+lines were relativized: the price-based recovery line
+(peak × (1 − 0.20)) sits BELOW entry whenever the peak gain is under
+~25%, where "recovery" is meaningless. `forecast/harvest.py`'s
+`_collapse_confirmed` and `backtest/replay.py`'s completion index keep
+the price-based rule untouched — the harvest/legacy path is out of
+scope, per the ruling. Why it matters: a +20% event (peak 1.2, entry
+1.0) previously confirmed only on a fall below 0.60 (40% below entry),
+so pump-and-hold paths stayed censored past the cap; it now confirms
+at 1.10.
+
+Fixture re-derivation (fixtures.md, entry 1.0000 throughout). NO
+fixture's emitted label set changes under the new rule — confirmation
+is judged on the global peak and no label records the confirmation
+time — but four derivations/checkpoints change, recorded here:
+
+- Fixture 1 (peak 2.6): cross 1.30 → 1.80; the crossing on the decline
+  moves 6.1667h → 4.1667h (grid). Recovery line 2.08 → 2.28. Still
+  confirmed; labels unchanged.
+- Fixture 2 (peak 3.2 @504h): cross 1.60 → 2.10; crossing 530.0000h →
+  521.9167h (grid). Still confirmed; labels unchanged.
+- Fixture 3 (monotone rise to cap): no fall ever → still unconfirmed /
+  censored. Unchanged.
+- Fixtures 4/4B (flat ±2%): no qualifying rise; confirmation never
+  invoked. Unchanged.
+- Fixture 5 (spike 2.0, instant retrace to 1.0): cross 1.00 → 1.50,
+  recovery 1.60 → 1.80; the retrace print (1.0000) now lands strictly
+  BELOW the cross line (previously it landed exactly ON it, which
+  pinned the ≤ comparison). Verdict UNCHANGED: still confirmed, still
+  the documented known false positive — not "fixed", per the ruling.
+- Fixture 5B (thin depth at the spike): spot confirmation identical to
+  fixture 5 → still confirmed; EV labels unchanged.
+- Fixture 6 (Peak B 3.66): cross 1.83 → 2.33; crossing on B's decline
+  moves 16.0833h → 15.0000h (grid). Still confirmed; labels unchanged.
+  JUSTIFICATION CHANGE: fixtures.md's robustness note ("Peak A is
+  unconfirmed under per-peak semantics too") no longer holds — under
+  gain-relative lines A's own cross is 1.70, its give-back bottomed at
+  1.30, and no recovery to A's recovery line (2.12) occurs within 4h
+  of A's crossing, so A WOULD confirm under a per-peak reading. The
+  implemented function is global-peak only, so the label outcome is
+  unchanged; only the doc's justification is superseded.
+  (fixtures.md itself lives outside the repo; the parent may apply
+  these four walk updates there.)
+- Fixture 6B (Peak B 3.66 @14h): cross → 2.33; crossing on the decline
+  moves 18.0000h → ~16.9h (grid). Still confirmed; labels unchanged.
+
+Test expectations re-derived (each marked RE-DERIVED in place):
+- `tests/test_event_peak_confirmation.py` — rewritten for the new
+  lines (entry 1.0, peak 10: cross 5.5 / recovery 8.2). The
+  exactly-50%-of-price boundary pair became the half-the-GAIN boundary
+  pair (fall to 5.5 confirms, inclusive; 5.6 does not). The 49%-fall
+  case FLIPPED verdict: a fall to 5.1 gives back 54.4% of the gain and
+  now confirms. The 4h-recovery boundary print moved 8.0 → 8.2
+  (exactly on the new recovery line); the late-recovery print moved
+  8.0 → 8.5. Added the required pair: pump-and-hold (peak 1.25,
+  settles 1.10 — 60% give-back) CONFIRMS; holding 80% of the gain
+  (settles 1.20) does NOT.
+- `tests/test_event_censoring_edges.py` — case (3) split in two: the
+  unconfirmed-peak case now falls only to 1.30 (retains 60% of the
+  gain; cross line 1.25 never crossed) and stays
+  censored/unconfirmed_peak; the OLD case-(3) path (fall to 1.05, a
+  90% give-back the price rule left censored) is now a completed
+  event — the labeler-level pump-and-hold proof.
+- `tests/test_event_fixture_slow.py` — the mid-build dip: the prefix
+  (≤504h) still confirms nothing, but by the global-peak semantics
+  (the prefix's maximum is its final print), not the dip's depth; the
+  dip segment in isolation now CONFIRMS the 1.50 plateau peak
+  (crossing 1.25 crossed at the 1.125 bottom, no recovery to 1.40
+  within 4h) — pinned as the new rule's behavior. Day-0/day-10 label
+  expectations unchanged (the labeler judges the full series' global
+  peak, 3.10).
+
+### Tests
+
+- New `tests/test_event_falsification_gates.py` (14 tests): the four
+  gate states at the status layer; mission merge keeps the 24h keys;
+  denominators through the real chain (n=10 and n=40 gradings →
+  not_yet with the floor-100 shortfall; an inverted 320-row ranking →
+  F1 failed → falsified; the cells suite's clearing builders →
+  validated); `run_harness` stamps the block (6 bars, summaries
+  denominating all 5 seeded points, entry_event/exit_event cells
+  beside the unchanged event_forecast cells); the engine flip
+  (falsified gate → status "falsified" + red health + forecasts still
+  written; not-yet gate → "ok"; unreadable gate → "ok", no key).
+- Full gate on the branch (2026-12-07): pytest — the whole suite run
+  in six chunks (a single -x run was SIGTERM'd under box contention;
+  chunk logs in the agent's scratch, results identical in shape to a
+  single run): every chunk green except ONE failure,
+  `tests/test_paper_api.py::test_candidates_endpoint`, which pinned
+  the /paper/candidates payload's EXACT key set; the payload
+  legitimately gains the 8 event-gate keys via the merged mission
+  status, so the test's expected set was extended (with a §6.2
+  comment) and the file re-verified green (8 passed). Accumulated
+  coverage 82.33% vs the 75.7% floor. Ruff: my 10 files clean; the
+  whole tree carries exactly the base tip's 3 pre-existing errors +
+  2 pre-existing unformatted files (all in `scripts/campaign_*.py`,
+  flagged by this VM's newer ruff 0.16.4; verified identical on a
+  pristine 7d55471 worktree — zero new findings). Mypy over all
+  MYPY_PACKAGES: clean (3 errors found in my new code during the run
+  — a keyword-only `_ladder_gain` argument, a `result` redefinition,
+  a `datetime | None` assignment — all fixed and re-verified).
+  check_broken_imports / check_declared_deps / check_lock_sync: OK.
+- Diff: 10 files, +876/−95 on tracked files plus the new test file —
+  `forecast/labels.py` (gain-relative confirmation + caller),
+  `forecast/event_engine.py` (gate consult + status flip),
+  `validation/harness.py` (3 loaders + run_harness grading block),
+  `validation/report.py` (report fields), `validation/status.py`
+  (event gate + mission merge), tests: `test_event_falsification_gates.py`
+  (new, 14), `test_event_peak_confirmation.py` (rewritten, 12),
+  `test_event_censoring_edges.py` (case 3 split, 7),
+  `test_event_fixture_slow.py` (dip test re-derived),
+  `test_paper_api.py` (payload key set +8).

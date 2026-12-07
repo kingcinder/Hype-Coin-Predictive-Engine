@@ -9,9 +9,9 @@ split into pure helpers so synthetic self-tests exercise the same code path.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 from sqlalchemy import func, select, tuple_
@@ -54,11 +54,19 @@ from validation.metrics import (
 from validation.report import MetricCell, ValidationReport
 from validation.resolution import (
     EVENT_CAP_HOURS,
+    CensoringCause,
     EventEvidence,
     Resolution,
+    ResolutionState,
     classify_resolution,
     summarize_resolutions,
 )
+
+if TYPE_CHECKING:
+    # validation.event_cells imports from THIS module (the shared
+    # constants/helpers), so the runtime import is lazy — inside the
+    # loaders below — and only the annotations live at module level.
+    from validation.event_cells import EventEntryRow, EventExitRow
 
 # Design doc §2.1.3: embargo must be >= the 24h forward horizon.
 EMBARGO_HOURS = 48
@@ -1903,6 +1911,342 @@ def load_event_resolutions(session: Session, *, as_of: datetime | None = None) -
     return resolutions
 
 
+# --- S16 falsification-gate loaders (validation-spec §1/§2/§4) -------------
+#
+# These build the row contracts validation.event_cells grades. The
+# event_cells import is lazy (function-level): event_cells imports
+# this module's constants, so a module-level import here would cycle.
+
+_EVENT_GRADING_LABEL_TYPES = EVENT_LABEL_TYPES + (
+    "event_censoring_cause",
+    "event_hours_to_trough",
+)
+
+
+def _load_event_grading_labels(session: Session) -> dict[tuple[int, datetime], dict[str, str]]:
+    """Event labels grouped by (asset_id, ts), wider than
+    :func:`_load_event_labels`: the grading loaders also need the
+    censoring cause and the trough timing."""
+    grouped: dict[tuple[int, datetime], dict[str, str]] = {}
+    for label in session.scalars(
+        select(models.Label).where(models.Label.label_type.in_(_EVENT_GRADING_LABEL_TYPES))
+    ).all():
+        label_ts = _as_utc(label.ts)
+        if label_ts is None:
+            continue
+        grouped.setdefault((label.asset_id, label_ts), {})[label.label_type] = label.label_value
+    return grouped
+
+
+def load_event_entry_rows(session: Session) -> list[EventEntryRow]:
+    """S16 grading rows for the event model (validation-spec §1/§2).
+
+    One row per persisted ``gbm-hist-v2-event`` forecast decision
+    point, carrying the forecast's own outputs (§1.2) and its S15
+    resolution state (§2). The §2 state machine
+    (:func:`load_event_resolutions`) is the grading authority — its
+    peak confirmation is the label set's criterion (spec §2.1) — and
+    the event label set supplies states only for forecast points the
+    S15 universe (points carrying a ``forward_max_gain_pct`` label)
+    does not cover. ``actual_max_gain_pct`` is that forward-max-gain
+    label (the unconditional path maximum, §1.3); a resolved event's
+    peak gain comes from the event label set, falling back to the
+    same path maximum.
+
+    ``volume_rank_value`` is the decision point's
+    ``volume_acceleration`` feature — the F2 volume-only comparator,
+    the same series ``scripts/falsify_entry_rank.py`` ranks by.
+    ``phase_at_score`` joins from the risk outcome at the same
+    decision ts, as in :func:`load_entry_rows`.
+
+    ``leakage_excluded`` is always False here, and that is a stated
+    limitation, not an oversight: §1.4's exclusion is enforced where
+    it can be — the event engine's per-sample training purge —
+    because per-forecast training manifests are not persisted, so a
+    grading loader cannot reconstruct which eval points a given
+    model trained on. Nothing is silently dropped instead: every
+    forecast point is denominated, and the bars' denominators are
+    the full eval tail.
+    """
+    from validation.event_cells import CENSORED, RESOLVED_EVENT, RESOLVED_NO_EVENT, EventEntryRow
+
+    labels_by_point = _load_event_grading_labels(session)
+    resolutions = {(r.asset_id, r.decision_ts): r for r in load_event_resolutions(session)}
+    gains: dict[tuple[int, datetime], float] = {}
+    for label in session.scalars(
+        select(models.Label).where(models.Label.label_type == LABEL_FORWARD_MAX_GAIN)
+    ).all():
+        ts = _as_utc(label.ts)
+        if ts is None:
+            continue
+        try:
+            gains[(label.asset_id, ts)] = float(label.label_value)
+        except (TypeError, ValueError):
+            continue
+    phases: dict[tuple[int, datetime], str] = {}
+    for outcome in load_outcomes(session):
+        outcome_ts = _as_utc(outcome.decision_ts)
+        if outcome_ts is not None and outcome.phase_at_score:
+            phases[(outcome.asset_id, outcome_ts)] = outcome.phase_at_score
+    volumes: dict[tuple[int, datetime], float] = {}
+    for feature in session.scalars(
+        select(models.Feature).where(models.Feature.feature_name == "volume_acceleration")
+    ).all():
+        feature_ts = _as_utc(feature.decision_ts)
+        if feature_ts is not None:
+            volumes[(feature.asset_id, feature_ts)] = float(feature.feature_value)
+    history_end = _asset_history_end(session)
+    forecasts = session.scalars(
+        select(models.Forecast).where(models.Forecast.model_version == _event_model_version())
+    ).all()
+    rows: list[EventEntryRow] = []
+    for f in forecasts:
+        details = f.details or {}
+        key_ts = _ts_key(details.get("source_features_ts"))
+        if key_ts is None:
+            key_ts = _as_utc(f.decision_ts)
+        if key_ts is None:
+            continue
+        key = (f.asset_id, key_ts)
+        labels = labels_by_point.get(key, {})
+        p_event = _float_or_none(getattr(f, "p_event", None))
+        if p_event is None:
+            p_event = _float_or_none(details.get("p_event"))
+        expected_gain = _float_or_none(getattr(f, "expected_peak_gain_pct", None))
+        if expected_gain is None:
+            expected_gain = _float_or_none(details.get("expected_peak_gain_pct"))
+        resolution: str = CENSORED
+        cause: str | None = None
+        censoring_hours: float | None = None
+        actual_hours: float | None = None
+        actual_peak: float | None = None
+        actual_max: float | None = None
+        res = resolutions.get(key)
+        if res is not None:
+            resolution = res.state.value
+            if res.state is ResolutionState.CENSORED:
+                cause = res.cause.value if res.cause is not None else None
+                censoring_hours = res.censoring_hours
+            elif res.state is ResolutionState.RESOLVED_EVENT:
+                actual_hours = res.event_hours
+                actual_peak = _float_or_none(labels.get("event_peak_gain_pct"))
+                if actual_peak is None:
+                    actual_peak = gains.get(key)
+                actual_max = gains.get(key)
+            else:  # RESOLVED_NO_EVENT
+                actual_max = gains.get(key)
+        elif labels.get("event_complete") == "1":
+            occurred = _float_or_none(labels.get("event_occurred"))
+            if occurred == 1.0:
+                resolution = RESOLVED_EVENT
+                actual_hours = _float_or_none(labels.get("event_hours_to_peak"))
+                actual_peak = _float_or_none(labels.get("event_peak_gain_pct"))
+                actual_max = gains.get(key)
+                if actual_max is None:
+                    actual_max = actual_peak
+            elif occurred == 0.0:
+                resolution = RESOLVED_NO_EVENT
+                actual_max = gains.get(key)
+        else:
+            # No S15 coverage and no completed event label: censored.
+            # The event label set names the cause where it wrote one;
+            # the censoring time is the observed span to the asset's
+            # history end, bounded by the cap (§2.4.1).
+            cause = labels.get("event_censoring_cause") or CensoringCause.CAP_NOT_REACHED.value
+            end = history_end.get(f.asset_id)
+            censoring_hours = (
+                min(max((end - key_ts).total_seconds() / 3600.0, 0.0), EVENT_CAP_HOURS)
+                if end is not None
+                else 0.0
+            )
+        rows.append(
+            EventEntryRow(
+                asset_id=f.asset_id,
+                decision_ts=key_ts,
+                p_event=p_event,
+                expected_hours_to_peak=_float_or_none(f.expected_hours_to_peak),
+                expected_peak_gain_pct=expected_gain,
+                research_priority=_float_or_none(details.get("research_priority")),
+                volume_rank_value=volumes.get(key),
+                phase_at_score=phases.get(key),
+                resolution=resolution,
+                censoring_cause=cause,
+                censoring_hours=censoring_hours,
+                actual_hours_to_peak=actual_hours,
+                actual_peak_gain_pct=actual_peak,
+                actual_max_gain_pct=actual_max,
+                leakage_excluded=False,
+            )
+        )
+    return rows
+
+
+def load_event_paired_v1_rows(
+    session: Session, entry_rows: list[EventEntryRow]
+) -> list[EventEntryRow]:
+    """The §6.3 paired v1 rows: the SAME decision points, v1 ranking.
+
+    The v1 ranking at a decision point is the persisted Score's
+    ``research_priority`` — the same value :func:`load_entry_rows`
+    grades the 24h entry mission by — while the event row's own
+    priority is the v2 event formula from the forecast details. Each
+    paired row is a copy of the event row with only the ranking
+    swapped: resolution and actuals are identical by construction,
+    which is what makes the comparison paired. Points with no Score
+    carry no v1 ranking and simply do not pair.
+    """
+    priorities: dict[tuple[int, datetime], float] = {}
+    for score in session.scalars(select(models.Score)).all():
+        score_ts = _as_utc(score.decision_ts)
+        if score_ts is not None:
+            priorities[(score.asset_id, score_ts)] = float(score.research_priority)
+    paired: list[EventEntryRow] = []
+    for row in entry_rows:
+        if row.decision_ts is None:
+            continue
+        v1_priority = priorities.get((row.asset_id, row.decision_ts))
+        if v1_priority is not None:
+            paired.append(replace(row, research_priority=v1_priority))
+    return paired
+
+
+def load_event_exit_rows(
+    session: Session,
+    *,
+    settings: Settings | None = None,
+    entry_rows: list[EventEntryRow] | None = None,
+) -> list[EventExitRow]:
+    """§4 exit-grading episodes for resolved-event decision points.
+
+    Built with the same replay machinery and cost basis as
+    :func:`load_exit_rows`' ExitRows (``trading.exit_policy``'s
+    replay constants, ``forecast.harvest.harvest_path`` executable
+    peaks): the episode enters at the first print after the decision,
+    impact-adjusted via ``simulate_buy`` (the ReplayEntry
+    convention), and every strategy's sells net through the same
+    ``simulate_sell`` costs. The policy under test is §4.1's
+    predicted-peak exit — sell everything at the first print at or
+    after ``decision_ts + expected_hours_to_peak``; a predicted exit
+    past the observed path liquidates at the last print, the replay
+    convention — NOT the v1 ExitPolicy that load_exit_rows grades.
+    ``hold_gain_pct`` sells everything at the post-peak trough print;
+    when no print follows the peak the aftermath is unobserved and
+    the row carries ``hold_gain_pct=None`` (exit-censored, §4
+    preamble) while still counting in the block's denominators.
+    Points with no executable (depth-carrying) peak, or no positive
+    executable gain, earn no episode at all — absence, never a
+    fabricated zero, mirroring ``replay_exit_rows``.
+    """
+    from bisect import bisect_right
+    from decimal import Decimal
+
+    from backtest.replay import ReplayEntry
+    from backtest.runner import point_in_time_market_rows
+    from common.time import ensure_utc
+    from forecast.harvest import WINDOW_REFERENCE_FRACTION, harvest_path
+    from forecast.labels import aligned_harvest_rows, forward_path, point_in_time_depth_series
+    from trading.costs import simulate_buy
+    from trading.exit_policy import _entry_qty, _gain, _ladder_gain, _sell_proceeds
+    from validation.event_cells import RESOLVED_EVENT, EventExitRow
+
+    settings = settings or get_settings()
+    if entry_rows is None:
+        entry_rows = load_event_entry_rows(session)
+    _start_raw, end_raw = session.execute(
+        select(func.min(models.MarketSnapshot.ts), func.max(models.MarketSnapshot.ts))
+    ).one()
+    if end_raw is None:
+        return []
+    end = _as_utc(end_raw)
+    assert end is not None  # narrowed by the check above
+    cap = timedelta(hours=float(settings.forecast_event_cap_hours))
+    rows_out: list[EventExitRow] = []
+    for row in entry_rows:
+        if row.resolution != RESOLVED_EVENT or row.expected_hours_to_peak is None:
+            continue
+        if row.decision_ts is None:
+            continue
+        decision_ts = row.decision_ts
+        market_rows = point_in_time_market_rows(session, asset_id=row.asset_id, decision_ts=end)
+        series = [
+            (ensure_utc(mr.ts), float(mr.price_usd))
+            for mr in market_rows
+            if ensure_utc(mr.observed_at) <= end and mr.price_usd and mr.price_usd > 0
+        ]
+        series.sort(key=lambda item: item[0])
+        stamps = [ts for ts, _price in series]
+        entry_idx = bisect_right(stamps, decision_ts)
+        if entry_idx >= len(series):
+            continue
+        entry_ts, raw_price = series[entry_idx]
+        fill = simulate_buy(
+            size_sol=Decimal("1"),
+            quote_price=Decimal(str(raw_price)),
+            slip_pct=Decimal("5"),
+            fee_pct=Decimal("1"),
+            priority_sol=Decimal("0"),
+        )
+        entry_price = float(fill.effective_price)
+        forward_rows = [
+            (ts, price) for ts, price in series[entry_idx + 1 :] if ts <= decision_ts + cap
+        ]
+        if not forward_rows:
+            continue
+        path = forward_path(entry_price, decision_ts, forward_rows)
+        if path is None:
+            continue
+        depth_series = point_in_time_depth_series(session, asset_id=row.asset_id, observed_by=end)
+        hpath = harvest_path(
+            entry_price,
+            decision_ts,
+            aligned_harvest_rows(forward_rows, depth_series),
+            settings=settings,
+        )
+        if hpath is None:
+            continue
+        pev = hpath.executable_peak_gain_pct[WINDOW_REFERENCE_FRACTION]
+        if pev is None or pev <= 0.0:
+            continue  # no executable upside in this window: not an episode
+        qty_total = _entry_qty(entry_price)
+        target = decision_ts + timedelta(hours=row.expected_hours_to_peak)
+        exit_price = forward_rows[-1][1]
+        for ts, price in forward_rows:
+            if ts >= target:
+                exit_price = price
+                break
+        policy_gain = _gain(_sell_proceeds(qty_total, 1.0, exit_price))
+        ladder_gain = _ladder_gain(
+            ReplayEntry(
+                asset_id=row.asset_id,
+                decision_ts=decision_ts,
+                entry_ts=entry_ts,
+                entry_price=entry_price,
+                path=path,
+                forward_rows=tuple(forward_rows),
+            ),
+            settings=settings,
+        )
+        horizon_gain = _gain(_sell_proceeds(qty_total, 1.0, forward_rows[-1][1]))
+        peak_idx = max(range(len(forward_rows)), key=lambda i: forward_rows[i][1])
+        hold_gain: float | None = None
+        if peak_idx < len(forward_rows) - 1:
+            trough_price = min(price for _ts, price in forward_rows[peak_idx:])
+            hold_gain = _gain(_sell_proceeds(qty_total, 1.0, trough_price))
+        rows_out.append(
+            EventExitRow(
+                asset_id=row.asset_id,
+                decision_ts=decision_ts,
+                pev_gain_pct=pev,
+                clairvoyant_gain_pct=path.max_gain_pct,
+                policy_gain_pct=policy_gain,
+                ladder_gain_pct=ladder_gain,
+                horizon_gain_pct=horizon_gain,
+                hold_gain_pct=hold_gain,
+            )
+        )
+    return rows_out
+
+
 def load_ensemble_history(session: Session) -> list[dict[str, Any]]:
     state = session.scalar(select(models.EnsembleState).limit(1))
     if state is None:
@@ -2616,7 +2960,8 @@ def run_harness(
 
     # Event-forecast cells (design doc 2026-12-02 §4): v2 event forecasts
     # graded against event labels, report-only (no status.py gate reads
-    # them). Placed AFTER the exit block and OUTSIDE the stale-forecast
+    # THESE cells — the gated S16 grading follows below). Placed AFTER
+    # the exit block and OUTSIDE the stale-forecast
     # branch above: event evaluation must not be skipped because v1
     # forecasts are stale. Event rows are split with the SAME cutoff as
     # the entry/exit rows — evaluation reads the eval tail only. The
@@ -2640,6 +2985,46 @@ def run_harness(
         f"{event_census['censored']} censored (right-censored points are "
         "excluded from grading, never graded as misses)"
     )
+
+    # Event falsification gates (validation-spec §6/§8; amendment
+    # 2026-12-07): the S16 F1–F6 grading over the SAME eval tail as
+    # the report-only event cells above. Unlike those cells, this
+    # block is LOAD-BEARING: the report carries the falsification
+    # rows and the §6.2 declaration, validation.status reads them as
+    # the event mission's gate, and the event forecast engine
+    # surfaces a failed bar as its run status. The report-only
+    # event_forecast cells above stay, unchanged. (Lazy import:
+    # validation.event_cells imports this module's constants.)
+    from validation.event_cells import grade_event_model
+
+    grading_entry_rows = load_event_entry_rows(session)
+    eval_grading_entry_rows: list[EventEntryRow] = []
+    if cutoff is None:
+        eval_grading_entry_rows = list(grading_entry_rows)
+    else:
+        for grading_row in grading_entry_rows:
+            grading_ts = _as_utc(grading_row.decision_ts)
+            if grading_ts is None or grading_ts > cutoff:
+                eval_grading_entry_rows.append(grading_row)
+    eval_grading_exit_rows = load_event_exit_rows(
+        session, settings=settings, entry_rows=eval_grading_entry_rows
+    )
+    paired_v1_rows = load_event_paired_v1_rows(session, eval_grading_entry_rows)
+    grading = grade_event_model(
+        eval_grading_entry_rows,
+        eval_grading_exit_rows,
+        regime=regime,
+        paired_v1_rows=paired_v1_rows,
+    )
+    report.cells.extend(grading.cells)
+    report.falsification = [bar.as_dict() for bar in grading.falsification]
+    report.event_entry_validated = grading.event_entry_validated
+    report.event_exit_validated = grading.event_exit_validated
+    report.event_better_than_v1_baseline = grading.better_than_v1_baseline
+    report.event_declaration_note = grading.declaration_note
+    report.event_entry_summary = grading.entry_summary.as_dict()
+    report.event_exit_summary = grading.exit_summary.as_dict()
+    report.notes.append(f"event falsification gates: {grading.declaration_note}")
 
     # Ensemble weight-tracking meta-metric (harness-computed accuracy series).
     tracking = ensemble_weight_tracking(ensemble_history, scorer_accuracy_history)

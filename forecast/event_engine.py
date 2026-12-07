@@ -136,6 +136,27 @@ def _event_min_samples(settings: Settings) -> int:
     return int(getattr(settings, "forecast_event_min_samples", 30))
 
 
+def _falsification_gate() -> dict[str, Any] | None:
+    """The event mission's falsification-gate state, or ``None``.
+
+    Reads the newest validation report's F1–F6 block via
+    ``validation.status.event_validation_status`` (amendment
+    2026-12-07: the bars are status gates). Lazy import and a broad
+    guard, by design: the gate is a reporting-layer read of report
+    files, and a reporting failure must degrade the gate to "not
+    read" — never break a forecast run. ``None`` means the gate could
+    not be read at all; a dict with state ``unreported`` means it was
+    read and no gated report exists yet. Only the ``falsified``
+    state changes a run's status.
+    """
+    try:
+        from validation.status import event_validation_status
+
+        return event_validation_status()
+    except Exception:  # noqa: BLE001 - the gate degrades, never crashes the run
+        return None
+
+
 def _research_priority_event(
     p_event: float,
     expected_peak_gain_pct: float | None,
@@ -372,18 +393,50 @@ class EventForecastEngine:
             )
         except Exception:  # noqa: BLE001 - persistence is best-effort, as in v1.
             pass
-        record_health(
-            session,
-            component=HEALTH_COMPONENT,
-            state="ok",
-            message=(
-                f"{len(predicted)} event forecasts, {len(samples)} samples "
-                f"denominated at {horizon:g}h ({events} events, "
-                f"{censored} censored excluded)"
-            ),
-        )
-        return {
-            "status": "ok",
+        # Falsification gate (validation-spec §6; amendment 2026-12-07):
+        # when the newest gated validation report FALSIFIES the event
+        # model — any F1–F6 bar failed at its verdict floor — this run
+        # reports "falsified" instead of silently publishing as "ok",
+        # and the health record goes red naming the failed bars. The
+        # forecasts themselves are still written: they are data, and
+        # the next validation run grades them like any other; the gate
+        # governs the model's reported status, not the data pipeline.
+        # No gated report (or an unreadable gate) leaves the run's
+        # status untouched — unreported is not a pass, but it is also
+        # not a falsification.
+        gate = _falsification_gate()
+        falsified = gate is not None and gate.get("event_validation_state") == "falsified"
+        if falsified:
+            assert gate is not None  # narrowed by the falsified check above
+            failed_bars = [
+                str(bar.get("bar") or "?")
+                for bar in gate.get("event_falsification") or []
+                if isinstance(bar, dict) and bar.get("status") == "failed"
+            ]
+            record_health(
+                session,
+                component=HEALTH_COMPONENT,
+                state="red",
+                message=(
+                    f"event model FALSIFIED by {', '.join(failed_bars) or 'an F1-F6 bar'} "
+                    f"({gate.get('event_validation_report')}): "
+                    f"{len(predicted)} event forecasts still written, "
+                    f"{len(samples)} samples denominated at {horizon:g}h"
+                ),
+            )
+        else:
+            record_health(
+                session,
+                component=HEALTH_COMPONENT,
+                state="ok",
+                message=(
+                    f"{len(predicted)} event forecasts, {len(samples)} samples "
+                    f"denominated at {horizon:g}h ({events} events, "
+                    f"{censored} censored excluded)"
+                ),
+            )
+        result = {
+            "status": "falsified" if falsified else "ok",
             "samples": len(samples),
             "events": events,
             "censored": censored,
@@ -395,6 +448,15 @@ class EventForecastEngine:
             "forecasts": len(predicted),
             "metrics": dict(self._last_metrics),
         }
+        if gate is not None:
+            result["validation"] = {
+                "state": gate.get("event_validation_state"),
+                "report": gate.get("event_validation_report"),
+                "reason": gate.get("event_validation_reason"),
+            }
+            if falsified:
+                result["falsification"] = gate.get("event_falsification") or []
+        return result
 
     # ---------------------------------------------------------------- dataset
 
