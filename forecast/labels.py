@@ -877,18 +877,36 @@ def event_peak_confirmed(
     points: list[tuple[datetime, float]],
     *,
     settings: Settings,
+    entry_price: float,
 ) -> tuple[datetime, float] | None:
     """The confirmed forward peak of a spot-price series, or ``None``.
 
-    Mirrors ``forecast.harvest._collapse_confirmed`` applied to the
-    spot-price series instead of the depth-weighted EV series: the
-    peak is the running forward maximum (earliest argmax), and it is
-    confirmed by the first subsequent fall of at least
-    ``harvest_collapse_drawdown_fraction`` from the peak that is NOT
-    followed, within 4h of the crossing, by a recovery to within
-    ``harvest_collapse_recovery_fraction`` of the peak. A crossing that
-    recovers inside 4h does not confirm; a later crossing that does
-    not recover does. Returns ``(peak_ts, peak_price)`` when confirmed.
+    The peak is the running forward maximum (earliest argmax), as in
+    ``forecast.harvest._collapse_confirmed`` — but the event layer's
+    confirmation is GAIN-RELATIVE (amendment 2026-12-07, Dither's
+    ruling): the peak confirms when the price gives back at least
+    ``harvest_collapse_drawdown_fraction`` of the peak's GAIN over the
+    entry price — the cross line is ``entry + fraction * (peak -
+    entry)``, half the rise surrendered at the default 0.50 — and is
+    NOT followed, within 4h of the crossing, by a recovery to the
+    gain-relative recovery line ``entry + (1 -
+    harvest_collapse_recovery_fraction) * (peak - entry)``. The
+    recovery line is relativized on the same gain for coherence: the
+    price-based line (``peak * (1 - recovery_fraction)``) sits BELOW
+    the entry price whenever the peak gain is under ~25%, where
+    "recovery" would be meaningless. A crossing that recovers inside
+    4h does not confirm; a later crossing that does not recover does.
+    Returns ``(peak_ts, peak_price)`` when confirmed.
+
+    The harvest/legacy path keeps its price-based rule
+    (``forecast.harvest._collapse_confirmed`` is untouched): the two
+    layers answer different questions — harvest confirms a collapse
+    from the peak price, the event layer confirms that a rise has
+    ended by surrendering half of itself. Under the old price-based
+    line a +20% event (peak 1.2 on entry 1.0) confirmed only if the
+    price fell below 0.60 — 40% BELOW entry — so pump-and-hold paths
+    stayed censored past the cap; under the gain-relative line the
+    same event confirms at 1.10.
     """
     if not points:
         return None
@@ -897,9 +915,12 @@ def event_peak_confirmed(
     for ts, price in norm[1:]:
         if price > peak_price:
             peak_ts, peak_price = ts, price
+    if peak_price <= entry_price:
+        return None  # no gain over entry: there is no rise to confirm the end of
     peak_index = next(i for i, (_, price) in enumerate(norm) if price == peak_price)
-    cross_line = peak_price * (1.0 - settings.harvest_collapse_drawdown_fraction)
-    recovery_line = peak_price * (1.0 - settings.harvest_collapse_recovery_fraction)
+    gain = peak_price - entry_price
+    cross_line = entry_price + settings.harvest_collapse_drawdown_fraction * gain
+    recovery_line = entry_price + (1.0 - settings.harvest_collapse_recovery_fraction) * gain
     for i in range(peak_index, len(norm)):
         ts, price = norm[i]
         if price > cross_line:
@@ -1157,7 +1178,11 @@ def generate_event_labels(
             price >= entry_price * (1.0 + settings.forecast_ignition_threshold)
             for _, price in forward_points
         )
-        confirmed = event_peak_confirmed(forward_points, settings=settings) if qualifying else None
+        confirmed = (
+            event_peak_confirmed(forward_points, settings=settings, entry_price=entry_price)
+            if qualifying
+            else None
+        )
 
         if confirmed is not None:
             peak_ts, peak_price = confirmed

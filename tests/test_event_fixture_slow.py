@@ -10,9 +10,16 @@ rows. The path:
   multi-day plateaus at 1.25 (96-168h), 1.50 (216-288h) and 1.70
   (408-480h);
 - a 25% mid-build dip: 1.50 -> 1.125 at 300h, recovering to 1.50 by
-  324h. A 25% fall must NOT confirm a peak — the confirmation rule
-  (``event_peak_confirmed``) needs a >= 50% fall from the peak with no
-  recovery to within 20% of the peak within 4h;
+  324h. RE-DERIVED 2026-12-07 (gain-relative confirmation,
+  amendment 3): measured on the day-0 entry (1.00), the dip gives
+  back 75% of the plateau's +50% gain — past the gain-relative cross
+  line (1.25) — so the dip segment in isolation DOES confirm the
+  plateau peak under the current rule. The day-0 event is unaffected:
+  ``event_peak_confirmed`` judges the GLOBAL peak of the full forward
+  series (the final 3.10), never a mid-build local peak. Under the
+  retired price-based rule the dip confirmed nothing (its line sat
+  at 0.75); the pinned segment expectation changed with the rule —
+  see ``test_mid_build_dip_does_not_confirm_a_peak``;
 - a 35-hour TOTAL GAP in week 2 (no snapshots with 178h < ts < 212h;
   the surviving neighbours are 178h and 213h);
 - a final acceleration 1.85 -> 3.10 over 504-552h (peak at 552h,
@@ -41,7 +48,7 @@ the day-0 / day-10 events, whose confirmed peaks are the evidence.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -286,18 +293,36 @@ def test_day10_mid_plateau_completes_with_later_peak(session):
 
 def test_mid_build_dip_does_not_confirm_a_peak(session):
     settings = get_settings()
-    # Everything up to the end of the 3-week grind (504h) — the full
-    # dip (25% fall to 1.125 at 300h), its recovery, plateau C and
-    # the rise to 1.85: no peak in this prefix is confirmed, because
-    # no fall from any running peak reaches the 50% confirmation
-    # line (the dip only reaches 25% below the 1.50 plateau peak).
+    # RE-DERIVED 2026-12-07 for gain-relative confirmation
+    # (amendment 3). Everything up to the end of the 3-week grind
+    # (504h) — the full dip, its recovery, plateau C and the rise to
+    # 1.85: the prefix still confirms nothing, but the reason is the
+    # GLOBAL-peak semantics, not the dip's depth: the prefix's
+    # maximum is its final print (1.85 at 504h), and no fall from
+    # that peak exists inside the prefix.
     prefix = [(T0 + timedelta(hours=ts), price) for ts, price in POINTS if ts <= 504.0]
-    assert event_peak_confirmed(prefix, settings=settings) is None
-    # The dip segment in isolation likewise confirms nothing.
+    assert event_peak_confirmed(prefix, settings=settings, entry_price=1.0) is None
+    # The dip segment in isolation now CONFIRMS the plateau peak —
+    # the flipped expectation, derived not assumed: the segment's
+    # global peak is 1.50 (first printed at 216h); on the day-0 entry
+    # of 1.00 the gain-relative cross line is 1.00 + 0.5 * 0.50 =
+    # 1.25, the dip bottoms at 1.125 (a 75% give-back), and no print
+    # within 4h of the crossing reaches the gain-relative recovery
+    # line (1.00 + 0.8 * 0.50 = 1.40) — the price is still falling
+    # toward 1.125 through the whole window. Under the retired
+    # price-based rule (cross line 0.75) this segment confirmed
+    # nothing. The day-0 EVENT is unchanged either way: the labeler
+    # judges the full forward series, whose global peak is the final
+    # 3.10 (asserted below and by the day-0 label tests).
     dip_segment = [
         (T0 + timedelta(hours=ts), price) for ts, price in POINTS if 216.0 <= ts <= 324.0
     ]
-    assert event_peak_confirmed(dip_segment, settings=settings) is None
+    # (The helper normalizes to tz-aware UTC; the fixture's T0 is
+    # naive for SQLite, so the expected peak stamp is made aware.)
+    assert event_peak_confirmed(dip_segment, settings=settings, entry_price=1.0) == (
+        (T0 + timedelta(hours=216.0)).replace(tzinfo=UTC),
+        1.50,
+    )
     # And the completed day-0 event's peak is the FINAL 3.10 peak at
     # 552h, not the pre-dip 1.50 plateau — the dip did not terminate
     # the event early.
