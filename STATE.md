@@ -2801,3 +2801,266 @@ triggered by span-short live data.
 The three pending amendments (F1–F6 validation gate wiring, global
 research-priority reframe, gain-relative peak confirmation) were not
 touched.
+
+## TRACK A STREAM 3 — HISTORY-IMPORT TOOLING (2026-12-03, local build only)
+
+- **Deliverable:** `scripts/import_snapshot_history.py` +
+  `tests/test_import_history.py` (4 tests, green; ruff check +
+  format clean). NOT run against the VPS or codypc — the execution
+  owner runs the real import, serialized, with this tooling.
+- **Import set = the event labeler's exact read path**
+  (`generate_event_labels` in forecast/labels.py +
+  `point_in_time_market_rows` in backtest/runner.py): `features`
+  (decision points — without them imported snapshots are inert),
+  `market_snapshots` (entry + forward path), and the reference
+  chain they join through: `pairs`, `venues`, `assets`, `pools`,
+  `chains`, `sources`. `labels` are NOT imported (labeler OUTPUT;
+  stale `event_complete` rows would suppress recomputation) and
+  neither are `liquidity_snapshots` / `holders` (not read by the
+  event labeler).
+- **Semantics:** insert-missing-only on each table's own declared
+  unique constraint, FKs resolved through parent natural keys
+  (source/target surrogate ids never need to agree): chains
+  (slug); sources (name); venues (name, chain); assets (chain,
+  address); pools (chain, address); pairs (venue, base_asset,
+  quote_asset, pool); features (asset, decision_ts, feature_name);
+  market_snapshots (pair, ts, source). Existing keys are skipped,
+  never updated/deleted; skips classified identical vs conflicting
+  (target wins, difference reported). Datetime key components
+  compare as parsed instants; carried values copy byte-identically.
+  `market_snapshots.raw_evidence_id` is nulled on insert (evidence
+  lake not imported; labeler never reads the pointer) and counted
+  as `evidence_refs_nulled`. Schema-tolerant (column intersection;
+  aborts rather than fabricate a NOT NULL value). One transaction;
+  `--dry-run` rolls back; `--report-json` for the machine-readable
+  report. The tool takes no backup — operator discipline owns that.
+- **Proof (scratch fixtures, source/target with overlapping rows
+  and disjoint surrogate ids):** run 1 inserts exactly the missing
+  rows (chains 1, sources 1, venues 1, assets 1, pools 1, pairs 2,
+  features 2, snapshots 11; skips split identical/conflicting as
+  designed, incl. a renamed asset, a repriced snapshot, and a
+  revalued feature — all kept at target values); per-row sha256 of
+  every in-scope table proves zero pre-existing rows changed;
+  run 2 inserts 0 everywhere. End-to-end: after the merge, the real
+  `generate_event_labels` resolves the imported October decision
+  point to a completed event (peak gain 1.200000 at +4h) that had
+  no labels pre-merge.
+
+## TRACK B — LIVE VERDICT (2026-12-03, closing owner)
+
+- **Merged + live on the VPS:** HEAD `b344cf2`, the six live-fix
+  modifications preserved in the working tree, `serpent.service`
+  active since 2026-12-03 23:06:21 UTC on the Track B code,
+  NRestarts 0, cycling normally.
+- **The full pass COMPLETED** (pid 437468, `/tmp/vps_generate.py`,
+  log `/tmp/trackb_pass.log` on the VPS): run status `ok`, event
+  model saved 23:02:50 UTC
+  (`forecast_gbm-hist-v2-event_20261203_230250.pkl`, deployed by
+  its comparison gate). **The event forecaster trained for the
+  first time** — the single-class refusal is gone:
+  `event_forecast.status = ok`, samples 41,171 (= 7,114 completed
+  points + 34,057 denominated negatives), positives at the chosen
+  denomination 6,538 (576 completed events peaking after 24h
+  correctly re-denominate as negatives at 24h — the arithmetic
+  closes exactly), `training_horizon_hours = 24.0` (the largest
+  tier clearing min-samples + purge-split + two-class bars on
+  ~3.5 days of live history), `training_denominated_negatives =
+  34,057`, `resolved_missing_labels 0`,
+  `completed_missing_features 0`.
+- **v2 forecasts LIVE:** 10,463 rows / 10,463 assets under
+  `gbm-hist-v2-event`, written 23:01:26–23:02:50 UTC, details
+  stamped `training_horizon_hours 24.0` /
+  `denomination_hours 24.0` / `event_cap_hours 24.0` with
+  `cap_hours 1008` — a 24h-denominated `p_event`, never readable
+  as a cap probability. Sampled `p_event` values are sane
+  (0.29–0.33).
+- **Label census post-pass (DB, SELECT-only):** completed points
+  7,114 (the Dec-2 set 5,539 + 1,575 newly completed), ALL
+  events; completed NO-events (cap-complete) still 0 — expected
+  on live data alone until ~2027-01-11, and the reason Track A
+  exists. Censored 252,482, each with a cause (history_ended
+  113,007 / cap_not_reached 96,600 / thin_evidence 32,113 /
+  unconfirmed_peak 10,762) and an `event_observed_span_hours`
+  row (252,482 — the three-row censored contract is live);
+  span bands: <24h 203,610 / 24–72h 48,872 / ≥72h 0. Labels
+  total 2,436,782.
+- **Training-time metrics (NOT validation verdicts):**
+  test-slice precision_at_10 1.0, hours_to_peak MAE 1.59h.
+- **FLAGGED DEFECT — recorded, NOT fixed in this stage:**
+  the `expected_peak_gain_pct` regressor output is
+  broken-scale. Stored v2 rows carry
+  `expected_peak_gain_pct ≈ 3.28e+26` and the run's
+  `peak_gain_mae` is 2.35e+40: the gain regressor is fit on
+  the raw, heavy-tailed peak-gain scale and extrapolates
+  without bound. The `p_event` classifier and the
+  hours-to-peak regressor are sane; the gain term feeding
+  `research_priority_event` on v2 rows is NOT trustworthy at
+  face value until this is fixed (a log-scale gain target is
+  the obvious direction — the priority lead term already
+  works in log space). Needs its own ruling/fix cycle; no
+  threshold was tuned here to mask it.
+
+## TRACK A — EXECUTION (2026-12-03, closing owner)
+
+- **Source verified DEEP:** the F: original's import set —
+  features 162,568,536 rows; market_snapshots 53,247 rows
+  spanning **2026-05-01 10:00 → 2026-11-28 20:00** across
+  22,139 pairs; assets 24,831; pools 22,080; venues 59;
+  sources 30; chains 3. Decision points through roughly
+  mid-October 2026 have fully contained 1008h forward spans
+  inside the recorded history, so cap-complete no-events
+  become mintable the moment the import lands.
+- **Extractor v3 in flight:** `C:\data-pour\extract_f3.py`
+  (pid 27052, launched 2026-12-03 23:56 UTC) — extent-mapped
+  READ-ONLY reads of the F: original (the census-proven
+  path; the inode stream misresolves this file), writing
+  SPLIT stagings: features rowid ≤ 81,000,000 →
+  `C:\serpent-backfill\staging\serpent-staging-a.db`, above
+  → `I:\serpent-backfill\staging\serpent-staging-b.db`;
+  every other table in full to both, so each staging is
+  independently importable. Phase 3 verifies BOTH stagings
+  with ordinary-SQLite `integrity_check` + count
+  reconciliation against the walk counts before anything
+  ships; a staging that fails integrity does not ship.
+  Log: `C:\data-pour\extract_f3.log`.
+
+## TRACK A — FINISHER DIAGNOSIS: MERGE A FOUND MID-FLIGHT, SEQUENCE STOPPED (2026-12-04)
+
+- **Service failure explained:** `serpent.service` FAILED
+  2026-12-04 16:41:49 UTC, exit 130 after
+  `engine_shutdown_hard_timeout` during the planned stop for
+  Merge A (33m35s runtime; graceful shutdown exceeded the 30s
+  hard timeout). Not a code crash; the service is down because
+  the merge needs it down.
+- **Merge A is MID-FLIGHT on the VPS** (found by the finisher,
+  contradicting the handoff assumption that no worker was
+  running): pid 463305, started 2026-12-04 16:42:00 UTC,
+  ~7.5h CPU at ~100%, RSS 370–618 MB, still running at
+  2026-12-05 00:13 UTC with the WAL actively growing
+  (5,082,246,632 B); no `merge-report-a.json` yet. Command:
+  the patched streaming tool, `--batch-size 20000`, source
+  `/opt/serpent/data/import-staging/serpent-staging-a.db`
+  (9,718,747,136 B; sha256
+  `d4ad377a1d55f1a1ba6242b14dc4188c1c73cb32c45c00f79ebf366cbbf1245d`).
+  **Tool identity proven:** the on-VPS tool and the local
+  worktree tool are byte-identical (sha256
+  `e094f0143eba540cc7b15bfe8f7fe75c5100850f570efdd166c9660e3a1f6b48`),
+  and the local tool's full test set re-ran green under the
+  finisher (7/7: 4 original + 3 streaming). Pre-merge target
+  counts (post-OOM-rollback snapshot, 16:08 UTC): features
+  17,660,294 / market_snapshots 407,833 / pairs 30,172 /
+  assets 13,735 / labels 2,508,513 — the live DB is untouched
+  by the in-flight transaction until it commits.
+- **STOP taken per the finisher brief's step-1 contingency**
+  (a process is mid-merge → do not restart the service;
+  report instead). The merge was NOT killed, restarted, or
+  interfered with; backups were NOT touched. Remaining
+  sequence for whoever resumes: watch pid 463305 to
+  completion → read merge-report-a.json → accounting identity
+  (inserted + identical + conflicting = staging-A source
+  counts: features 56,273,995 / snapshots 53,247 / pairs
+  22,139 / assets 24,831 / pools 22,080 / venues 59 /
+  sources 30 / chains 3) → full integrity_check → delete the
+  VPS staging file → restart service, verify cycling.
+- **Staging B is COMPLETE and verified on codypc**
+  (`I:\serpent-backfill\staging\`, identity guard passed):
+  12 shard DBs `staging-b-shard00..11.db` (~1.5 GB each,
+  Dec 4 02:51–02:53) + `manifest-b.json` — features
+  106,294,541 expected == 106,294,541 in shards, sum_ok,
+  all_shards_ok, max_rowid 187,294,541; every shard carries
+  the full reference set (chains 3 / sources 30 / venues 59 /
+  assets 24,831 / pools 22,080 / pairs 22,139 /
+  market_snapshots 53,247) with ref_counts_ok and
+  integrity_check "ok". Merge B = ship + merge each shard
+  under the same discipline (insert-missing-only composes;
+  later shards skip the reference rows as identical).
+  Staging A's codypc-side copy is absent from
+  `C:\serpent-backfill\staging` (parent probe) and from the
+  I: artifact dir; the operative copy is the one on the VPS.
+- **Disk watch for the resume:** VPS 22 GB free with a 5 GB
+  WAL that will fold into the DB at commit; B's shards total
+  ~18.4 GB — ship them in subsets, never all at once.
+
+## HISTORY IMPORT CAMPAIGN — FINISHER RECORD (2026-12-06/07)
+
+- **Dither's ruling (2026-12-06 ~15:33 PST):** delete ALL backups
+  on the VPS and the machinery that creates them, then upload the
+  codypc-merged DB and bring the engine up on it.
+- **Backups deleted (VPS, 2026-12-06 ~23:34 UTC), enumerated:**
+  /opt/serpent/data/backups/serpent-backup-20261203T022255Z
+  (6,483,935,466 B incl. archive.tar.gz 234 B),
+  serpent-backup-20261203T205037Z (9,373,876,224 B),
+  serpent-backup-20261204T103106Z (9,521,672,192 B incl. 0 B wal +
+  32,768 B shm); /opt/serpent/backups/ nightly pile:
+  serpent-20261201-first.db (539,746,304 B) + -shm (32,768 B) +
+  -wal (0 B), serpent-20261202.db (2,483,621,888 B),
+  serpent-20261203.db (6,626,324,480 B), serpent-20261204.db
+  (9,453,445,120 B), serpent-20261205.db (9,547,948,032 B),
+  serpent-20261206.db (9,547,948,032 B),
+  serpent-backup-2026-12-01.db (75,153,408 B), backup.log (380 B).
+  Total ≈ 63.65 GB. Free space after: 82,899,992,576 B.
+- **Machinery deleted:** serpent's crontab (its only entry was
+  `30 3 * * * /opt/serpent/.venv/bin/python /opt/serpent/backup_db.py`)
+  removed whole, and /opt/serpent/backup_db.py deleted (dedicated
+  nightly script; no other references). Verified: no serpent
+  crontab remains, no systemd timer covers these backups, root has
+  no crontab, ubuntu's crontab holds only the unrelated
+  Monetarium beacon. LEFT IN PLACE, reported: /home/ubuntu/
+  backup_vps.py — a manual one-shot serpent-DB backup helper
+  (takes a destination argument; not scheduled machinery), kept
+  under the brief's ambiguity caution.
+- **Upload:** codypc C:\serpent-bench\campaign-target.db
+  re-hashed on codypc (ec670029…3d712 ✓), scp direct to the VPS
+  (bench key, SCP_EXIT 0, ~2.5 h at ~6 MB/s), size
+  54,885,781,504 B exact; VPS-side sha256 ==
+  ec6700293453595d3321314565a61dbce0500a5e8c4a6a9e5e2b6050c2a3d712
+  ✓; moved to /opt/serpent/data/serpent-campaign.db, chowned
+  serpent:serpent; PRAGMA integrity_check (read-only, as serpent)
+  returned **ok** before the swap (~3.5 h on the VPS disk).
+- **Swap (2026-12-07 ~05:41 UTC):** service confirmed stopped;
+  serpent.db → serpent.db.pre-campaign-20261205; campaign file →
+  serpent.db; service started, active, NRestarts 0. Pre-swap
+  census on the merged DB verified exact: features 180,228,830,
+  market_snapshots 461,316 (+129 live), labels by type incl.
+  event_censored 252,482 with causes cap_not_reached 96,600 /
+  history_ended 113,007 / thin_evidence 32,113 /
+  unconfirmed_peak 10,762; event_complete 7,114; forecasts
+  gbm-hist-v1 232,070, gbm-hist-v2-event 10,463 (all stamped
+  event_cap_hours 24.0).
+- **LIVE VERIFICATION FAILED — SWAPPED BACK (2026-12-07
+  ~06:43 UTC), per the brief's step-4 contingency.** On the
+  merged DB the engine booted and crawlers fetched, but DB
+  writes stalled from ~05:44 UTC: market_snapshots froze at
+  +129 (max observed 05:42:33), zero new labels, zero new
+  forecasts, features count frozen, while ONE write transaction
+  (the service process itself was the only holder) grew the WAL
+  21 MB → 166 MB at ~90% CPU and the write queue starved
+  (write_queue_heartbeat_failed "database is locked" every
+  minute; exec_p99 20.7 s; last successful write_queue health
+  row 06:00:59). ~62 minutes of this with no landing write in
+  any user table = the service cannot run on the merged DB as
+  it stands on this box. Root cause NOT established: candidates
+  are a scale-pathological first forecast/label pass over 180M
+  feature rows under the 2 MB default page cache on the slow
+  VPS disk, or a long-transaction discipline in the cycle that
+  only bites at this scale. The merged DB itself is NOT corrupt
+  (hash + integrity + census all verified).
+- **Swap-back verified:** merged file preserved at
+  /opt/serpent/serpent.db.campaign-merged-20261207
+  (54,904,688,640 B, incl. its ~19 MB of post-boot writes) and
+  on codypc (pristine, C:\serpent-bench\campaign-target.db);
+  pristine DB restored as serpent.db (sha 88fc2bb8…5081 line);
+  service active, NRestarts 0; write_queue rows landing again
+  (06:47:30 vs frozen 06:00:59); features 17,660,294; the
+  forecast_labels pass on the restored DB completed its compute
+  at 07:22 UTC ({ignition 7969, collapse 1480, harvest 149059,
+  exit_window 73653, …} labels) though its health-row write was
+  itself lock-delayed. The pre-campaign fallback was therefore
+  NOT deleted (step 5 void) — it is the live database again.
+  Occasional "database is locked" warnings also occur on the
+  restored DB under first-cycle load (exec_p99 2.3 s vs the
+  merged run's 20.7 s); market_snapshots observed_at had not
+  advanced past 06:42:15 by 07:25 UTC on either DB — flagged
+  for the parent, not diagnosed here.
+- **Disk at record time:** 27,909,644,288 B free (73% used);
+  the merged DB occupies 54.9 GB on the VPS awaiting a ruling.
