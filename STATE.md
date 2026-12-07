@@ -3060,7 +3060,18 @@ touched.
   Occasional "database is locked" warnings also occur on the
   restored DB under first-cycle load (exec_p99 2.3 s vs the
   merged run's 20.7 s); market_snapshots observed_at had not
-  advanced past 06:42:15 by 07:25 UTC on either DB — flagged
-  for the parent, not diagnosed here.
-- **Disk at record time:** 27,909,644,288 B free (73% used);
+  advanced past 06:42:15 by 07:36 UTC on either DB, while the
+  write queue stayed live on the restored DB (rows landing at
+  06:47 and 07:36) — flagged for the parent, not diagnosed
+  here. NOTE: the parent's own probe (2026-12-06 23:18 PST)
+  found the service active on the old DB and asked whether
+  that was deliberate: yes — the swap-back + restart was the
+  brief's step-4 failure contingency, executed at ~06:43 UTC;
+  the service had been confirmed stopped immediately before
+  BOTH swaps (05:41 and 06:43 UTC).
+- **Disk at record time:** 27,704,590,336 B free (74% used);
   the merged DB occupies 54.9 GB on the VPS awaiting a ruling.
+- **Published:** this record + the import tool, its tests, and
+  the campaign loader/orchestrator are commit 94b827d on main
+  (pushed from event/integration; remote tip verified by
+  git ls-remote AND a fresh clone, both 94b827d).
