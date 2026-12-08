@@ -3157,3 +3157,47 @@ touched.
   post-swap census. The merged DB remains on the VPS awaiting a
   memory fix (streaming/chunked sample assembly) or a bigger host
   before any future swap retry.
+
+### Memory-wall fix + swap (2026-12-08) — streaming assembly; merged DB LIVE, verification pass running
+- Dither chose the code fix over a bigger host (2026-12-08 05:50 PST).
+  Sample assembly in both engines rewritten to streaming: column-only
+  `yield_per` streams replace the ORM `.all()` materializations in
+  `ForecastEngine._collect_samples` and
+  `EventForecastEngine._collect_event_samples`; semantics unchanged.
+- Gate: golden test byte-identical (3/3); census equivalence vs the
+  legacy reference passed; memory-bound test passed (VmHWM 305,236 kB
+  on a 1.04M-row synthetic); full project gate green (coverage 82.49%
+  vs 75.7% floor; 2 load-flake failures pass isolated in both fixed
+  and pristine trees). Independent adversarial verifier: 5/5 PASS.
+- Deployed to the VPS with SHA-256 verification (forecast/engine.py
+  d100cd0f…, forecast/event_engine.py 59bfc51a…); the six pre-existing
+  uncommitted live fixes and the txn fix preserved in the tree.
+- Old-DB proof: v1 training completed 2026-12-08 16:40:49 UTC under
+  the new code; v1 forecasts reached 233,273 (max 16:52:48 UTC);
+  service peak VmHWM 826,684 kB (~0.81 GB) vs the ~9.7 GB that
+  OOM-died on 2026-12-07.
+- SWAP EXECUTED 2026-12-08 16:58 UTC (guarded protocol): service
+  confirmed stopped; merged features re-verified == 180,228,830;
+  files swapped with WAL/SHM sidecars; service restarted on the
+  merged DB (MainPID 790433). Old DB preserved offline as
+  `serpent.db.old-live-20261208` (+wal/shm);
+  `serpent.db.pre-campaign-20261205` NOT deleted (superseded by the
+  import order below).
+- Parent live-verified 17:0x UTC: live serpent.db is the merged file
+  (56,374,673,408 B); service active, NRestarts 0, VmHWM 382,336 kB;
+  labels 9,947,779 (first pass in its label phase); snapshots
+  advancing on the merged DB (max 16:59:30 UTC); no lock errors.
+- OPEN at record time: the first merged-DB pass has not yet reached
+  sample assembly (the 2026-12-07 OOM point). Success bar: assembly
+  survives with peak RSS ≤ 6 GB and the first post-swap v1 +
+  v2-event forecasts land. A parent-side watch (hook
+  hypecoin-merged-watch, 10-min poll) reports the moment the bar is
+  met or any failure (OOM / RSS breach / service down / rollback)
+  occurs.
+- NEXT (Dither-ordered 2026-12-08 08:57 PST): once the merged DB is
+  accepted and working, import the old DB (serpent.db.old-live-
+  20261208) into it via the campaign history-import tooling —
+  features, snapshots, labels, forecasts — with per-table
+  before/after counts and integrity_check + foreign_key_check;
+  only after the import verifies, delete the old-live file set and
+  enumerate it.

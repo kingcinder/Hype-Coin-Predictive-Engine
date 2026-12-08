@@ -57,6 +57,7 @@ from common.time import ensure_utc, utc_now
 from forecast.engine import (
     _FORECAST_WRITE_BATCH_SIZE,
     _FORECAST_WRITE_MAX_HOLD_SECONDS,
+    _LABEL_STREAM_CHUNK_SIZE,
     FORECAST_FEATURE_NAMES,
     ForecastEngine,
     _feature_default,
@@ -434,18 +435,6 @@ class EventForecastEngine:
         ``len(samples) + censored + resolved_missing_labels +
         completed_missing_features`` accounts for every bookkept point.
         """
-        values_by_key: dict[tuple[int, datetime], dict[str, str]] = defaultdict(dict)
-        censored_observed_at: dict[tuple[int, datetime], datetime] = {}
-        for label in session.scalars(
-            select(models.Label).where(
-                models.Label.observed_at <= decision_ts,
-                models.Label.label_type.in_(_EVENT_LABEL_TYPES),
-            )
-        ).all():
-            key = (label.asset_id, ensure_utc(label.ts))
-            values_by_key[key][label.label_type] = label.label_value
-            if label.label_type == LABEL_EVENT_CENSORED:
-                censored_observed_at[key] = ensure_utc(label.observed_at)
 
         def _float(values: dict[str, str], name: str) -> float | None:
             raw = values.get(name)
@@ -458,7 +447,19 @@ class EventForecastEngine:
         resolved_missing_labels = 0
         completed_missing_features = 0
         denominated_negatives = 0
-        for (asset_id, ts), values in sorted(values_by_key.items()):
+
+        def absorb(
+            asset_id: int,
+            ts: datetime,
+            values: dict[str, str],
+            censored_at: datetime | None,
+        ) -> None:
+            """Adjudicate ONE decision point (the legacy per-point body,
+            verbatim): mint it as a denominated negative, count it as
+            censored / resolved-missing-labels / completed-missing-
+            features, or append its EventSample."""
+            nonlocal censored, resolved_missing_labels
+            nonlocal completed_missing_features, denominated_negatives
             if values.get(LABEL_EVENT_CENSORED) == "1":
                 cause = values.get(LABEL_EVENT_CENSORING_CAUSE) or CAUSE_UNRECORDED
                 # Track B minting: an eligible censored point (dense
@@ -476,7 +477,7 @@ class EventForecastEngine:
                 # stays censored and is counted here, never minted.
                 span = _float(values, LABEL_EVENT_OBSERVED_SPAN_HOURS)
                 if span is None and cause == "censored_cap_not_reached":
-                    generated_at = censored_observed_at.get((asset_id, ts))
+                    generated_at = censored_at
                     if generated_at is not None:
                         span = (generated_at - ts).total_seconds() / 3600.0
                 tier = (
@@ -488,7 +489,7 @@ class EventForecastEngine:
                 if tier is None or not features or span is None:
                     censored += 1
                     censored_by_cause[cause] += 1
-                    continue
+                    return
                 denominated_negatives += 1
                 samples.append(
                     EventSample(
@@ -505,16 +506,16 @@ class EventForecastEngine:
                         negative_tier_hours=tier,
                     )
                 )
-                continue
+                return
             if values.get(LABEL_EVENT_COMPLETE) != "1":
-                continue
+                return
             if LABEL_EVENT_OCCURRED not in values:
                 resolved_missing_labels += 1
-                continue
+                return
             features = self._v1._features_at(session, asset_id, ts)
             if not features:
                 completed_missing_features += 1
-                continue
+                return
             samples.append(
                 EventSample(
                     asset_id=asset_id,
@@ -527,6 +528,48 @@ class EventForecastEngine:
                     forward_max_drawdown_pct=_float(values, LABEL_EVENT_FORWARD_MAX_DRAWDOWN_PCT),
                 )
             )
+
+        # Streamed, ordered scan (2026-12-08 memory-wall fix; see
+        # _LABEL_STREAM_CHUNK_SIZE in forecast/engine.py). The legacy
+        # pass materialized every event label as an ORM entity
+        # (~7.66M rows on the merged DB) and then a dict-of-dicts over
+        # all ~2.54M bookkept points before adjudicating any of them.
+        # This scan streams bare column tuples ordered by
+        # (asset_id, ts) — the exact order the legacy pass adjudicated
+        # points in, sorted(values_by_key) — and absorbs each point the
+        # moment its rows end, so peak assembly memory is the sample
+        # pool itself (~126k points on the merged DB), never the label
+        # set or the point dicts.
+        current_key: tuple[int, datetime] | None = None
+        current_values: dict[str, str] = {}
+        current_censored_at: datetime | None = None
+        with session.execute(
+            select(
+                models.Label.asset_id,
+                models.Label.ts,
+                models.Label.label_type,
+                models.Label.label_value,
+                models.Label.observed_at,
+            )
+            .where(
+                models.Label.observed_at <= decision_ts,
+                models.Label.label_type.in_(_EVENT_LABEL_TYPES),
+            )
+            .order_by(models.Label.asset_id, models.Label.ts, models.Label.id)
+            .execution_options(stream_results=True, yield_per=_LABEL_STREAM_CHUNK_SIZE)
+        ) as label_rows:
+            for asset_id, raw_ts, label_type, label_value, raw_observed_at in label_rows:
+                key = (asset_id, ensure_utc(raw_ts))
+                if current_key is not None and key != current_key:
+                    absorb(current_key[0], current_key[1], current_values, current_censored_at)
+                    current_values = {}
+                    current_censored_at = None
+                current_key = key
+                current_values[label_type] = label_value
+                if label_type == LABEL_EVENT_CENSORED:
+                    current_censored_at = ensure_utc(raw_observed_at)
+        if current_key is not None:
+            absorb(current_key[0], current_key[1], current_values, current_censored_at)
         return EventAssembly(
             samples=samples,
             censored=censored,

@@ -94,6 +94,20 @@ _FORECAST_WRITE_BATCH_SIZE = 500
 # magnitude inside the 30 s busy timeout other writers run with.
 _FORECAST_WRITE_MAX_HOLD_SECONDS = 10.0
 
+# Chunk size for the streamed label scans in the sample collectors
+# (``_collect_samples`` here, ``_collect_event_samples`` in
+# forecast/event_engine.py). The collectors aggregate label rows as
+# bare column tuples in bounded chunks instead of materializing ORM
+# entities: the legacy ``session.scalars(select(Label)...).all()``
+# built the full entity list first — 9,947,779 Label entities on the
+# merged DB, ~7.5M of them event-bookkeeping rows the v1 collector
+# never reads — and that list (plus its identity-map weight) was the
+# memory wall that OOM-killed the 2026-12-07 merged-DB forecast pass
+# at ~9.7 GB anon RSS. The qualifying sample sets are small (140,230
+# v1 points, ~126k event points on the merged DB); only the scan was
+# unbounded.
+_LABEL_STREAM_CHUNK_SIZE = 5000
+
 # Numeric lifecycle_phase feature value -> phase slug for hazard conditioning.
 # Rank 5 covers the terminal exits (DEAD / RUGGED / SURVIVOR), which share the
 # same rank in the feature factory; a missing value means the asset had no
@@ -628,22 +642,51 @@ class ForecastEngine:
         # determined once both extremes of the forward path are observed,
         # so this is when the sample's outcome actually resolves.
         event_hours: dict[tuple[int, datetime], float] = {}
-        for label in session.scalars(
-            select(models.Label).where(models.Label.observed_at <= decision_ts)
-        ).all():
-            key = (label.asset_id, ensure_utc(label.ts))
-            if label.label_type in (LABEL_HOURS_TO_PEAK, LABEL_HOURS_TO_TROUGH):
-                try:
-                    hours = float(label.label_value)
-                except (TypeError, ValueError):
+        # Streamed, column-only scan (2026-12-08 memory-wall fix; see
+        # _LABEL_STREAM_CHUNK_SIZE). Only the four label types aggregated
+        # here are selected — the legacy scan loaded every label row as
+        # an ORM entity and skipped the rest — and the rows arrive as
+        # bare tuples in bounded chunks, so no entity list and no
+        # identity-map population is ever built. ORDER BY id pins the
+        # scan to the legacy rowid order, so the three dicts (whose
+        # insertion order the sample sequence inherits) are populated
+        # exactly as the entity scan populated them.
+        with session.execute(
+            select(
+                models.Label.asset_id,
+                models.Label.ts,
+                models.Label.label_type,
+                models.Label.label_value,
+                models.Label.label_source,
+            )
+            .where(
+                models.Label.observed_at <= decision_ts,
+                models.Label.label_type.in_(
+                    (
+                        LABEL_IGNITION,
+                        LABEL_COLLAPSE,
+                        LABEL_HOURS_TO_PEAK,
+                        LABEL_HOURS_TO_TROUGH,
+                    )
+                ),
+            )
+            .order_by(models.Label.id)
+            .execution_options(stream_results=True, yield_per=_LABEL_STREAM_CHUNK_SIZE)
+        ) as label_rows:
+            for asset_id, raw_ts, label_type, label_value, label_source in label_rows:
+                key = (asset_id, ensure_utc(raw_ts))
+                if label_type in (LABEL_HOURS_TO_PEAK, LABEL_HOURS_TO_TROUGH):
+                    try:
+                        hours = float(label_value)
+                    except (TypeError, ValueError):
+                        continue
+                    event_hours[key] = max(event_hours.get(key, 0.0), hours)
                     continue
-                event_hours[key] = max(event_hours.get(key, 0.0), hours)
-                continue
-            if label.label_type not in (LABEL_IGNITION, LABEL_COLLAPSE):
-                continue
-            targets[key][label.label_type] = 1 if label.label_value == "1" else 0
-            if label.label_source:
-                sources[key] = label.label_source
+                if label_type not in (LABEL_IGNITION, LABEL_COLLAPSE):
+                    continue
+                targets[key][label_type] = 1 if label_value == "1" else 0
+                if label_source:
+                    sources[key] = label_source
         samples: list[Sample] = []
         for (asset_id, ts), values in targets.items():
             if ts + forward > decision_ts:
