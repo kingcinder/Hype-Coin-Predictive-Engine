@@ -50,7 +50,7 @@ eth_abi==6.0.0
 fastapi==0.141.1
 feedparser==6.0.14
 feedparser-sgmllib==2.1.0
-filelock==3.32.4
+filelock==4.3.0
 freezegun==1.5.5
 frozenlist==1.8.0
 greenlet==3.5.5
