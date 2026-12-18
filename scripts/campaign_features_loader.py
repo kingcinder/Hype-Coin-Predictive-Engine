@@ -15,6 +15,7 @@ The append itself is a single transaction: carried columns copied
 byte-identically, asset_id remapped to the target id, fresh target ids
 assigned by SQLite -- exactly the tool's candidate-row construction.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -143,21 +144,17 @@ def main() -> int:
         raise PreflightError(f"P4 FAIL: {collisions} source keys collide with target")
 
     # ---- append, one transaction
-    select_cols = ", ".join(
-        "m.tgt_id" if col == "asset_id" else f'f."{col}"' for col in carried
-    )
+    select_cols = ", ".join("m.tgt_id" if col == "asset_id" else f'f."{col}"' for col in carried)
     col_list = ", ".join(f'"{c}"' for c in carried)
     target.execute("BEGIN")
     try:
         cur = target.execute(
-            f'INSERT INTO features ({col_list}) SELECT {select_cols} '
+            f"INSERT INTO features ({col_list}) SELECT {select_cols} "
             "FROM src.features f JOIN asset_map m ON m.src_id = f.asset_id"
         )
         inserted = cur.rowcount
         if inserted != src_count:
-            raise PreflightError(
-                f"APPEND FAIL: inserted {inserted} != source rows {src_count}"
-            )
+            raise PreflightError(f"APPEND FAIL: inserted {inserted} != source rows {src_count}")
         target.execute("COMMIT")
     except BaseException:
         target.execute("ROLLBACK")
@@ -198,4 +195,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except PreflightError as exc:
         print(f"PREFLIGHT_ABORT: {exc}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
