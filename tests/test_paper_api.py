@@ -68,6 +68,18 @@ def test_candidates_endpoint(client, session) -> None:
         "exit_validated",
         "exit_validation_reason",
         "exit_validation_report",
+        # Event-mission falsification gate (validation-spec §6.2,
+        # amendment 2026-12-07): mission_validation_status carries the
+        # event keys beside the 24h keys, and the payload surfaces the
+        # merged status verbatim.
+        "event_entry_validated",
+        "event_exit_validated",
+        "event_validation_state",
+        "event_validation_report",
+        "event_validation_reason",
+        "event_falsification",
+        "event_better_than_v1_baseline",
+        "event_declaration_note",
     }
     assert body["candidates"][0]["mint"] == asset.address
     assert set(body["candidates"][0]) == set(CANDIDATE_KEYS)

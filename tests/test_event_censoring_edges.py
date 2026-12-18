@@ -8,9 +8,10 @@ implementation would most plausibly write a lie:
 
 - a no-event claim (``event_occurred="0"``) before the 1008h cap has
   elapsed, or after it has elapsed on evidence too thin to support it;
-- an event claim for a rise whose peak never confirmed (a fall smaller
-  than the 50% confirmation fraction, or no fall at all) before the
-  data ran out.
+- an event claim for a rise whose peak never confirmed (a fall that
+  gives back less than half the peak's gain over the entry price —
+  the gain-relative confirmation rule, amendment 2026-12-07 — or no
+  fall at all) before the data ran out.
 
 In every case below the ONLY rows written for the decision point must
 be ``event_censored="1"`` plus its ``event_censoring_cause`` row (the
@@ -220,20 +221,25 @@ def test_cap_elapsed_but_evidence_stops_halfway_is_censored_not_no_event(session
     _assert_cause(session, asset.id, CENSORING_CAUSE_THIN_EVIDENCE)
 
 
-def test_rise_with_only_30pct_fall_from_peak_is_censored_peak_unconfirmed(session):
-    # (3) Qualifying rise: 1.0 -> 1.5 at +2h (+50% >= the +20%
-    # threshold). The price then falls to 1.05 — only 30% below the
-    # peak, above the confirmation cross line at 50% of the peak
-    # (0.75) — and the data ends there. The peak is unconfirmed, so
-    # no event_occurred row and no peak measurements: censored only.
+def test_rise_holding_more_than_half_its_gain_is_censored_peak_unconfirmed(session):
+    # (3) RE-DERIVED for the gain-relative confirmation rule
+    # (amendment 2026-12-07). Qualifying rise: 1.0 -> 1.5 at +2h
+    # (+50% >= the +20% threshold), a gain of 0.50. The price then
+    # falls to 1.30 and holds: it retains 0.30 of the gain (60% —
+    # more than half), never reaching the gain-relative cross line
+    # at entry + 0.5 * gain = 1.25. The peak is unconfirmed, so no
+    # event_occurred row and no peak measurements: censored only.
+    # (The pre-amendment version of this case fell to 1.05 and was
+    # censored because the price-based cross line sat at 0.75; under
+    # the gain-relative rule that path CONFIRMS — see the next test.)
     points = [
         (0, 1.0),
         (1, 1.2),
         (2, 1.5),  # peak
-        (3, 1.05),  # -30% from peak; confirmation needs -50%
-        (4, 1.05),
-        (6, 1.05),
-        (10, 1.05),  # data ends, still above the cross line
+        (3, 1.30),  # gives back 40% of the gain; cross line is 1.25
+        (4, 1.30),
+        (6, 1.30),
+        (10, 1.30),  # data ends, still holding 60% of the gain
     ]
     asset, _pair, _source = _seed_asset(session, symbol="SHALLOWFALL", points=points)
     session.commit()
@@ -241,6 +247,39 @@ def test_rise_with_only_30pct_fall_from_peak_is_censored_peak_unconfirmed(sessio
     session.commit()
     _assert_censored_only(session, asset.id, counts)
     _assert_cause(session, asset.id, CENSORING_CAUSE_UNCONFIRMED_PEAK)
+
+
+def test_rise_giving_back_over_half_its_gain_completes_under_gain_relative(session):
+    # (3b) The pre-amendment case (3) path, re-derived: the same rise
+    # to 1.5, then a fall to 1.05 — only 30% below the peak PRICE, so
+    # the old price-based cross line (50% of peak = 0.75) was never
+    # crossed and the point was censored as an unconfirmed peak. But
+    # the fall gives back (1.5 - 1.05) / 0.5 = 90% of the gain, far
+    # past the gain-relative cross line (1.25), and no print recovers
+    # to the gain-relative recovery line (1 + 0.8 * 0.5 = 1.40)
+    # within 4h of the crossing: the peak CONFIRMS and the point
+    # completes as an event. This is the pump-and-hold shape the
+    # amendment exists to resolve instead of censoring.
+    points = [
+        (0, 1.0),
+        (1, 1.2),
+        (2, 1.5),  # peak
+        (3, 1.05),  # -30% from peak price; -90% of the gain
+        (4, 1.05),
+        (6, 1.05),
+        (10, 1.05),
+    ]
+    asset, _pair, _source = _seed_asset(session, symbol="GIVEBACK", points=points)
+    session.commit()
+    counts = generate_event_labels(session, decision_ts=T0 + timedelta(hours=10))
+    session.commit()
+    assert counts["completed_events"] == 1
+    assert counts["censored"] == 0
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_OCCURRED) == "1"
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_COMPLETE) == "1"
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_CENSORED) is None
+    assert _label_value(session, asset.id, T0, LABEL_EVENT_CENSORING_CAUSE) is None
+    assert float(_label_value(session, asset.id, T0, LABEL_EVENT_PEAK_GAIN)) == 0.5
 
 
 def test_rise_still_at_peak_at_data_end_is_censored(session):
