@@ -148,6 +148,6 @@ watchdog==6.0.0
 watchfiles==1.2.0
 web3==7.16.0
 websockets==15.0.1
-Werkzeug==3.1.8
+Werkzeug==3.1.9
 xmltodict==1.0.4
 yarl==1.24.5
