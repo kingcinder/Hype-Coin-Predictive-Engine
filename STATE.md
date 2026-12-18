@@ -3411,3 +3411,53 @@ Test expectations re-derived (each marked RE-DERIVED in place):
   before/after counts and integrity_check + foreign_key_check;
   only after the import verifies, delete the old-live file set and
   enumerate it.
+
+## VPS RECONCILIATION + REPO CLEANUP — 2026-12-18
+
+- **VPS vs GitHub comparison (read-only census, 2026-12-18):** live HEAD
+  `b344cf2` (2026-12-03) is an ancestor of GitHub main; no unpublished
+  commits. Six uncommitted production fixes existed only on the VPS and
+  superseded GitHub (`common/config.py`, `crawlers/sources/whale_tracker.py`,
+  `ingestion/data_quality.py`, `ingestion/service.py`, `mempool/evm.py`,
+  `ops/notifier.py`, +199/−20), plus untracked `backfill-prep/` tooling.
+  The three forecast overlays were byte-identical to main. A redeploy from
+  GitHub main before this reconciliation would have regressed all six fixes.
+  `[verified 2026-12-18]`
+- **PR #11 — CI lint/format fix:** merged `3c77a03` (head `4f3b96f`).
+  Root cause of red CI: `ruff format --check` on
+  `scripts/campaign_b_orchestrator.py` + `scripts/campaign_features_loader.py`,
+  with 3 further ruff errors behind it (F401, 2× B904), all fixed.
+- **PR #12 — six VPS fixes + backfill-prep landed:** merged `bab2f1e`
+  (head `2e51446`). Five of six files byte-identical to VPS blobs;
+  `ingestion/service.py` carries a documented +6-line deviation seeding the
+  `website_probe` source in `ensure_reference_data` (fresh-DB correctness);
+  two `backfill-prep/` scripts ruff-formatted (semantics-preserving).
+  New tests: `tests/test_vps_live_fixes.py`; notifier tests updated to the
+  ntfy JSON publish contract.
+- **PR #13 — Dependabot dev-deps consolidated:** merged `635644a`
+  (head `b49ce64`). 8 of 9 bumps landed with companion pins
+  (`python-discovery` 1.6.1, `yarl` 1.25.1) so the lock resolves;
+  Dependabot PRs #2–#6, #8–#10 closed as superseded. Pillow 13.0.0
+  excluded: pinned streamlit 1.62.0 caps `pillow<13` (first compatible
+  streamlit is 1.67.0); PR #7 closed as blocked on a streamlit upgrade.
+- **PR #14 — amendments landed:** `amendments/falsification-gates-gain-relative`
+  rebased `792d1a6` → `159cb07` onto reconciled main (gain-relative peak
+  confirmation + F1–F6 falsification gates; forecast conflicts auto-merged
+  preserving bounded-txn/streaming fixes, STATE.md entries both kept),
+  merged `590d006`, branch pruned. Repo is main-only, zero open PRs.
+- **Full local gate:** 1945 passed / 0 failed / 21 skipped, coverage
+  82.52% (floor 75.7%); ruff check/format, mypy, broken-import,
+  declared-deps, and lock-sync guards all pass. `[verified 2026-12-18]`
+- **Repo settings enabled:** delete-branch-on-merge, Dependabot alerts +
+  security updates, secret scanning + push protection, private
+  vulnerability reporting. Branch ruleset/CodeQL NOT enabled
+  (recommendation only; coverage workflow pushes to main).
+- **NOT done / remaining:** VPS deploy/restart (live still `b344cf2` +
+  uncommitted fixes; deploy only on explicit direction, now safe from
+  reconciled main); DB backup (none exists; live DB 61.8 GB, disk 83%
+  full, old-live DB still present, import/delete step open); frozen
+  pipeline (decision time stuck at 2026-12-18 06:36 UTC restart,
+  gbm-hist-v2-event forecasts stale since 2026-12-14, database-locked
+  warnings); Oracle trial-content retrieval deadline 2026-12-22;
+  pillow/streamlit upgrade; `reports/` + `.freebuff/project-id`
+  tracked-despite-gitignore decision.

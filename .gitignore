@@ -48,3 +48,17 @@ serpent.db.lock
 config/trading_rules.json
 
 config/tracked_wallets.json
+
+# Secrets / keys / env variants (example stays tracked)
+.env.*
+!.env.example
+*.pem
+*.key
+
+# DB sidecars, model artifacts, editor/VPS backups, gate scratch
+*.db-journal
+*.pkl
+*.bak
+*.bak-*
+.gate-tmp/
+.gate-logs/
