@@ -46,6 +46,7 @@ from ingestion.source_clients import (
     EVMHolderClient,
     GeckoTerminalClient,
     SolanaRpcClient,
+    StaticWebsiteClient,
     get_rpc_url,
     probe_rpc_endpoint,
 )
@@ -241,6 +242,12 @@ class IngestionService:
             tier="venue",
             base_url="https://public-api.birdeye.so",
         )
+        # _probe_asset_websites looks this source up by name; the live DB
+        # got the row from storage/seed.py, but ensure_reference_data is
+        # what a fresh DB actually runs before a scan.
+        get_or_create_source(
+            session, name="website_probe", source_type="website", tier="official", base_url=None
+        )
         for name, source_type in [
             ("reddit_public", "social"),
             ("youtube_rss", "social"),
@@ -305,6 +312,8 @@ class IngestionService:
         try:
             decision_ts = utc_now()
             result["profiles"] = self._ingest_dexscreener_profiles(session)
+            self._commit_stage(session, stop)
+            result["website_probes"] = self._probe_asset_websites(session)
             self._commit_stage(session, stop)
             result["pairs"] += self._ingest_dexscreener_boosts(session)
             result["pairs"] += self._ingest_geckoterminal_new_pools(session)
@@ -494,6 +503,7 @@ class IngestionService:
                     "pair_id": s.pair_id,
                     "price_usd": s.price_usd,
                     "ts": s.ts,
+                    "observed_at": s.observed_at,
                     "source_id": s.source_id,
                     "volume_usd": s.volume_usd,
                 }
@@ -822,6 +832,52 @@ class IngestionService:
         finally:
             client.close()
         return count
+
+    def _probe_asset_websites(self, session: Session) -> int:
+        """Probe known asset websites; store results as website_probe evidence.
+
+        The ``website_probe`` source row and ``StaticWebsiteClient`` both
+        existed since the seed was written, but nothing ever called the
+        client, so the source never produced a row or a health entry. The
+        probe set is the most recently discovered asset websites, bounded
+        per scan; results land as one raw-evidence payload per scan.
+        """
+        source = self._source(session, "website_probe")
+        # End the profiles stage's transaction before any network I/O: the
+        # probes below are HTTP calls and must not hold SQLite's write lock.
+        session.commit()
+        urls = [
+            url
+            for url in session.scalars(
+                select(models.Asset.website_url)
+                .where(models.Asset.website_url.isnot(None))
+                .group_by(models.Asset.website_url)
+                .order_by(func.max(models.Asset.first_seen_at).desc())
+                .limit(25)
+            ).all()
+            if url
+        ]
+        if not urls:
+            return 0
+        client = StaticWebsiteClient()
+        try:
+            probes = [client.probe(url) for url in urls]
+        finally:
+            client.close()
+        ok_count = sum(1 for probe in probes if probe.get("ok"))
+        store_raw_evidence(
+            session,
+            source=source,
+            payload={"probes": probes},
+            observed_at=utc_now(),
+        )
+        record_health(
+            session,
+            component="source:website_probe",
+            state="ok",
+            message=f"{ok_count}/{len(probes)} websites reachable",
+        )
+        return len(probes)
 
     def _ingest_dexscreener_boosts(self, session: Session) -> int:
         source = self._source(session, "dexscreener")

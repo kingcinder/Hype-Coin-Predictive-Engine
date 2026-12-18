@@ -38,6 +38,10 @@ def _is_client_rejection(exc: Exception) -> bool:
 
 
 PAIR_CREATED_TOPIC = "0x0d3648bd0f6ba80134a33ba9275ac585d9d315f0ad8355cddefde31afa28d0e9"
+# Largest single eth_getLogs span the free public endpoints will serve
+# (Tenderly's public gateway caps at 1000 blocks; BlastAPI at 10, served by
+# the chunked path). A scan window wider than this can never succeed.
+_MAX_GETLOGS_SPAN = 900
 STABLE_SYMBOLS = {"USDC", "USDT", "DAI"}
 
 
@@ -83,6 +87,21 @@ class EVMFactoryWatcher:
                 latest_block=latest_block,
             )
             cursor_block = self._lookback_start(latest_block)
+        if latest_block - cursor_block > _MAX_GETLOGS_SPAN:
+            # A cursor that fell far behind (dead-endpoint era, downtime) can
+            # never catch up: every free endpoint caps eth_getLogs ranges far
+            # below the gap, so the single-shot request fails on every scan
+            # and the cursor never advances — the Base watcher wedged ~200k
+            # blocks behind on mainnet.base.org 429s this way. Skip to the
+            # servable tail window, the same remedy as the rewind above; the
+            # skipped span is gone, but the watcher is live again.
+            log.warning(
+                "evm_mempool_cursor_rewound",
+                chain=self.chain_slug,
+                cursor_block=cursor_block,
+                latest_block=latest_block,
+            )
+            cursor_block = latest_block - _MAX_GETLOGS_SPAN
         if latest_block <= cursor_block:
             return 0
         logs = self._pair_created_logs(cursor_block, latest_block)
