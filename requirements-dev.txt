@@ -83,7 +83,7 @@ packaging==26.3
 pandas==3.0.5
 parsimonious==0.10.0
 pathspec==1.1.1
-pillow==12.3.0
+pillow==13.0.0
 platformdirs==4.11.4
 plotly==6.9.0
 pluggy==1.6.0
