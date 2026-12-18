@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -86,7 +87,28 @@ class NtfyNotifier:
         ).all()
         sent = 0
         errors = 0
+        attempts = 0
+        deferred = 0
+        flush_started = time.monotonic()
         for alert in rows:
+            # Bounded flush: this stage runs inside the synchronous scan, so
+            # a slow/unreachable endpoint must never eat the scan cadence
+            # (2026-12-01: dropped-packet timeouts at ~30s per push against
+            # the whole un-notified backlog stretched scans to 4.5h and
+            # starved the hourly snapshot buckets). Rows not attempted stay
+            # un-notified and are retried on the next scan.
+            if attempts >= self.settings.ntfy_flush_max_attempts or (
+                time.monotonic() - flush_started > self.settings.ntfy_flush_budget_seconds
+            ):
+                deferred = len(rows) - attempts
+                log.warning(
+                    "ntfy_flush_budget_exhausted",
+                    attempted=attempts,
+                    deferred=deferred,
+                    pending=len(rows),
+                )
+                break
+            attempts += 1
             try:
                 self._send(session, alert)
                 alert.notified_at = utc_now()
@@ -102,12 +124,19 @@ class NtfyNotifier:
             component="notifier",
             state=state,
             message=(
-                f"{sent} pushed, {errors} failed, {len(rows)} pending; "
+                f"{sent} pushed, {errors} failed, {len(rows)} pending, "
+                f"{deferred} deferred; "
                 f"daily_digest={digest.get('status', 'unknown')}"
             ),
             error_count=errors,
         )
-        return {"sent": sent, "errors": errors, "pending": len(rows), "digest": digest}
+        return {
+            "sent": sent,
+            "errors": errors,
+            "pending": len(rows),
+            "deferred": deferred,
+            "digest": digest,
+        }
 
     def _daily_digest(self, session: Session, decision_ts: datetime) -> dict[str, Any]:
         """Send one durable digest per UTC day, retrying failed deliveries."""
@@ -289,6 +318,24 @@ class NtfyNotifier:
     def _post(self, message: str, headers: dict[str, str]) -> None:
         base_url = self.settings.ntfy_base_url.rstrip("/")
         topic = self.settings.ntfy_topic.strip("/")
+        # Publish via ntfy's JSON API instead of HTTP headers: httpx encodes
+        # headers as ASCII, so a token symbol containing a hair space
+        # (U+200A) or any other non-ASCII character in the Title made the
+        # push fail with "'ascii' codec can't encode" and the alert was
+        # never delivered. The JSON body is UTF-8 and carries the same
+        # title/priority/tags/click fields the headers used to.
+        payload: dict[str, Any] = {"topic": topic, "message": message}
+        if headers.get("Title"):
+            payload["title"] = headers["Title"]
+        if headers.get("Priority"):
+            try:
+                payload["priority"] = int(headers["Priority"])
+            except ValueError:
+                payload["priority"] = headers["Priority"]
+        if headers.get("Tags"):
+            payload["tags"] = [tag.strip() for tag in headers["Tags"].split(",") if tag.strip()]
+        if headers.get("Click"):
+            payload["click"] = headers["Click"]
         # H26: centralized client construction with an explicit, sanitized
         # proxy policy — a hostile proxy environment must not silently kill
         # every push at construction time (was: ntfy_push_failed with
@@ -296,7 +343,7 @@ class NtfyNotifier:
         with build_httpx_client(
             base_url=base_url, timeout=self.settings.ntfy_timeout_seconds
         ) as client:
-            response = client.post(f"/{topic}", content=message.encode("utf-8"), headers=headers)
+            response = client.post("/", json=payload)
             response.raise_for_status()
 
 

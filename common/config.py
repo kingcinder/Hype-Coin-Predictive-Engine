@@ -288,6 +288,12 @@ class Settings(BaseSettings):
     ntfy_topic: str = ""
     ntfy_timeout_seconds: float = 10.0
     ntfy_backlog_hours: int = 24
+    # Per-scan flush budget: the notifier stage runs inside the synchronous
+    # scan, so its backlog retry must be bounded or a dead endpoint can eat
+    # the scan cadence (2026-12-01: scans stretched to 4.5h on ~30s/push
+    # timeouts against an unreachable endpoint, starving snapshot buckets).
+    ntfy_flush_max_attempts: int = 100
+    ntfy_flush_budget_seconds: float = 60.0
     ntfy_daily_digest_enabled: bool = True
     ntfy_alert_types_csv: str = (
         "ignition_detected,liquidity_withdrawal_warning,syndicate_recidivism,"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import respx
@@ -12,7 +13,8 @@ from storage import models
 from tests.conftest import seed_market_asset
 
 NOW = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
-NTFY_URL = "https://ntfy.sh/serpent-test"
+# ntfy JSON publish endpoint: topic travels in the body, not the path
+NTFY_URL = "https://ntfy.sh/"
 
 
 def _seed_alert(session, *, asset_id: int, alert_type: str, created_at: datetime) -> models.Alert:
@@ -71,7 +73,9 @@ def test_acked_alerts_are_not_pushed(session) -> None:
     titles: list[str] = []
 
     def handler(request):
-        titles.append(request.headers.get("title", ""))
+        payload = json.loads(request.content)
+        assert payload["topic"] == "serpent-test"
+        titles.append(payload.get("title", ""))
         return Response(200, content=b"ok")
 
     with respx.mock:
@@ -101,12 +105,14 @@ def test_notifier_pushes_each_type_once(session) -> None:
     sent_payloads: list[dict] = []
 
     def handler(request):
+        payload = json.loads(request.content)
+        assert payload["topic"] == "serpent-test"
         sent_payloads.append(
             {
-                "body": request.content.decode(),
-                "title": request.headers.get("title"),
-                "priority": request.headers.get("priority"),
-                "tags": request.headers.get("tags"),
+                "body": payload["message"],
+                "title": payload.get("title"),
+                "priority": payload.get("priority"),
+                "tags": payload.get("tags"),
             }
         )
         return Response(200, content=b"ok")
@@ -124,8 +130,8 @@ def test_notifier_pushes_each_type_once(session) -> None:
         assert any("Syndicate Recidivism" in title for title in titles)
         assert any("Lifecycle Transition" in title for title in titles)
         lifecycle = next(item for item in sent_payloads if "Lifecycle Transition" in item["title"])
-        assert lifecycle["priority"] == "5"
-        assert lifecycle["tags"] == "collision"
+        assert lifecycle["priority"] == 5
+        assert lifecycle["tags"] == ["collision"]
 
     # idempotent: already-notified alerts are not re-pushed
     with respx.mock:
@@ -158,8 +164,9 @@ def test_notifier_retries_failed_push(session, capfd) -> None:
 
     logs = "".join(capfd.readouterr())
     assert "ntfy_push_failed" in logs
+    # The topic travels in the JSON body now, so it cannot leak via the
+    # request URL in an error log at all.
     assert "serpent-test" not in logs
-    assert "***" in logs
 
     with respx.mock:
         respx.post(NTFY_URL).mock(return_value=Response(200, content=b"ok"))
@@ -203,8 +210,10 @@ def test_notifier_pushes_rpc_pool_alert_without_an_asset(session) -> None:
     with respx.mock:
         route = respx.post(NTFY_URL).mock(return_value=Response(200, content=b"ok"))
         assert notifier.send_rpc_pool_event(event) is True
-        assert route.calls.last.request.headers["title"] == "[ETHEREUM] RPC Endpoint Down"
-        assert "15 minutes" in route.calls.last.request.content.decode()
+        payload = json.loads(route.calls.last.request.content)
+        assert payload["topic"] == "serpent-test"
+        assert payload["title"] == "[ETHEREUM] RPC Endpoint Down"
+        assert "15 minutes" in payload["message"]
 
 
 def test_notifier_sends_daily_digest_with_terminal_and_ignition_events(session) -> None:
@@ -242,10 +251,12 @@ def test_notifier_sends_daily_digest_with_terminal_and_ignition_events(session) 
     payloads: list[dict[str, str]] = []
 
     def handler(request):
+        payload = json.loads(request.content)
+        assert payload["topic"] == "serpent-test"
         payloads.append(
             {
-                "body": request.content.decode(),
-                "title": request.headers.get("title", ""),
+                "body": payload["message"],
+                "title": payload.get("title", ""),
             }
         )
         return Response(200, content=b"ok")

@@ -94,7 +94,15 @@ def check_market_snapshots(
             )
 
         # ── Stale price ─────────────────────────────────────────────
-        ts = snap.get("ts")
+        # Freshness is judged on observed_at when the caller provides it:
+        # stored snapshot ts is the hourly candle open by design, so a
+        # just-fetched current-hour candle reads up to ~60min "old" on ts
+        # alone and the 10-minute tick threshold flags every row
+        # (2026-12-01: 200/200 false-stale on live data). observed_at is
+        # when this pipeline actually saw the print — the staleness this
+        # check can honestly attest. Callers without observed_at (tests,
+        # lake rows) fall back to ts.
+        ts = snap.get("observed_at") or snap.get("ts")
         if ts is not None:
             age = ensure_utc(decision_ts) - ensure_utc(ts) if isinstance(ts, datetime) else None
             if age and age > timedelta(minutes=STALE_PRICE_MINUTES):
