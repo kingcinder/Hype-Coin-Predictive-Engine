@@ -69,7 +69,7 @@ joblib==1.5.3
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 librt==0.15.0
-Mako==1.4.1
+Mako==1.4.2
 MarkupSafe==3.0.3
 moto==5.2.3
 multidict==6.7.1
