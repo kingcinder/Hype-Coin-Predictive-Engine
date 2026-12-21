@@ -83,14 +83,19 @@ def _wait_for_port(host: str, port: int, timeout: float = 60.0) -> bool:
 
 def _terminate(proc: subprocess.Popen[bytes]) -> None:
     """Graceful SIGTERM first (the engine shuts its GUI/API down cleanly), then SIGKILL."""
-    if proc.poll() is not None:
-        return
-    proc.send_signal(signal.SIGTERM)
-    try:
-        proc.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=10)
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    if not hasattr(os, "killpg"):
+        # Windows: SIGTERM is TerminateProcess, so the engine cannot clean up
+        # its Streamlit child itself; sweep the orphaned tree by pid.
+        from engine.run import _signal_process_tree
+
+        _signal_process_tree(proc.pid, kill=True)
 
 
 # ---------------------------------------------------------------------------

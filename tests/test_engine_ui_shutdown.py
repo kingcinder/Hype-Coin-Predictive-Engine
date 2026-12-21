@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import os
-import signal
 import socket
 import subprocess
 import sys
 import time
 
-from engine.run import _kill_ui_group, _terminate_ui
+from engine.run import _kill_ui_group, _terminate_ui, _ui_process_group_id
 
 
 def _free_port() -> int:
@@ -56,7 +54,7 @@ def test_kill_ui_group_frees_the_port_without_waiting() -> None:
         ],
         start_new_session=True,
     )
-    pgid = os.getpgid(leader.pid)
+    pgid = _ui_process_group_id(leader.pid)
     try:
         leader.wait(timeout=10)
         assert _wait_for_port(port, open_=True), "worker never bound the UI port"
@@ -65,10 +63,7 @@ def test_kill_ui_group_frees_the_port_without_waiting() -> None:
 
         assert _wait_for_port(port, open_=False), "forced kill left the UI port bound"
     finally:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _kill_ui_group(leader, pgid)
 
 
 def test_terminate_ui_kills_orphaned_worker_holding_the_port() -> None:
@@ -95,7 +90,7 @@ def test_terminate_ui_kills_orphaned_worker_holding_the_port() -> None:
         ],
         start_new_session=True,
     )
-    pgid = os.getpgid(leader.pid)
+    pgid = _ui_process_group_id(leader.pid)
     try:
         leader.wait(timeout=10)
         assert _wait_for_port(port, open_=True), "worker never bound the UI port"
@@ -104,7 +99,4 @@ def test_terminate_ui_kills_orphaned_worker_holding_the_port() -> None:
 
         assert _wait_for_port(port, open_=False), "orphaned worker kept the UI port"
     finally:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _kill_ui_group(leader, pgid)

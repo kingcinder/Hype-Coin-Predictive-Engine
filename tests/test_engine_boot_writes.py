@@ -135,6 +135,10 @@ def _boot_engine(
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            # Windows: start_new_session is POSIX-only, so without an explicit
+            # process group CTRL_BREAK_EVENT broadcasts to pytest's console
+            # instead of targeting the engine alone.
+            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
         )
         engine = _Engine(
             proc=proc,
@@ -283,8 +287,38 @@ def _fail(message: str, engine: _Engine) -> None:
     raise AssertionError(f"{message}\n{detail}")
 
 
+def _send_sigint(proc: subprocess.Popen[bytes]) -> None:
+    """Deliver Ctrl+C/SIGINT to the engine process.
+
+    Windows ``Popen.send_signal`` rejects SIGINT, and CTRL_C_EVENT broadcasts
+    to every process sharing the console (it interrupts pytest too).
+    CTRL_BREAK_EVENT targets the engine's own process group
+    (``start_new_session=True``) and reaches the engine's SIGBREAK handler,
+    which runs the same graceful stop as SIGINT.
+    """
+    if os.name == "nt":
+        proc.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        proc.send_signal(signal.SIGINT)
+
+
 def _stop_group(proc: subprocess.Popen[bytes]) -> None:
     """Stop the engine and its Streamlit child (its own session/process group)."""
+    if not hasattr(os, "killpg"):
+        # Windows: no process groups or SIGKILL; stop the tree by pid (the
+        # engine's own shutdown kills its UI tree the same way).
+        from engine.run import _signal_process_tree
+
+        _signal_process_tree(proc.pid, kill=False)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            _signal_process_tree(proc.pid, kill=True)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if proc.poll() is not None:
             return
@@ -383,7 +417,7 @@ def test_engine_stops_cleanly_on_sigint_mid_scan(tmp_path: Path) -> None:
         ):
             _fail("the Streamlit UI never bound its port before the stop", engine)
 
-        engine.proc.send_signal(signal.SIGINT)
+        _send_sigint(engine.proc)
         try:
             returncode = engine.proc.wait(timeout=STOP_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
@@ -470,7 +504,7 @@ def test_engine_forced_shutdown_frees_standard_ports(tmp_path: Path) -> None:
             ):
                 _fail("the first scan never started, so shutdown had no active scan", engine)
 
-            engine.proc.send_signal(signal.SIGINT)
+            _send_sigint(engine.proc)
             # ``engine_shutdown_signal`` is emitted by the first handler before
             # the scan unwinds. Waiting for the later ``engine_shutting_down``
             # marker lets a fast clean epilogue finish before the forced signal.
@@ -492,7 +526,7 @@ def test_engine_forced_shutdown_frees_standard_ports(tmp_path: Path) -> None:
             # deterministically enters the force-exit branch; if the process
             # already exited, fall through and retry on a fresh engine.
             try:
-                engine.proc.send_signal(signal.SIGINT)
+                _send_sigint(engine.proc)
             except ProcessLookupError:
                 pass
             try:

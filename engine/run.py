@@ -79,9 +79,77 @@ def _wait_for_api(server, stop: threading.Event, timeout_seconds: float = 20.0) 
     return server.started
 
 
-def _process_group_alive(pgid: int) -> bool:
+def _ui_process_group_id(pid: int) -> int | None:
+    """POSIX process-group id for the UI leader; None where groups don't exist.
+
+    Windows has no ``os.getpgid``/``os.killpg`` (calling them crashed the
+    engine at UI spawn, before the first scan). There the UI tree is managed
+    by pid instead (see ``_descendant_pids``), so callers treat ``None`` as
+    "signal the tree rooted at the leader pid".
+    """
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return None
     try:
-        os.killpg(pgid, 0)
+        return int(getpgid(pid))
+    except OSError:
+        return None
+
+
+def _descendant_pids(root_pid: int) -> list[int]:
+    """All descendant pids of ``root_pid``, deepest branches first.
+
+    Walks the ppid graph instead of asking the leader for its children, so
+    workers orphaned by a dead Streamlit leader are still found: on Windows
+    an orphan keeps its dead parent's pid as its ppid.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return []
+    children: dict[int, list[int]] = {}
+    try:
+        for proc in psutil.process_iter(["pid", "ppid"]):
+            info = proc.info
+            if info.get("pid") is not None and info.get("ppid") is not None:
+                children.setdefault(int(info["ppid"]), []).append(int(info["pid"]))
+    except Exception:  # noqa: BLE001 - tree discovery is best-effort.
+        return []
+    ordered: list[int] = []
+    stack = list(children.get(root_pid, []))
+    while stack:
+        pid = stack.pop()
+        ordered.append(pid)
+        stack.extend(children.get(pid, []))
+    return ordered
+
+
+def _signal_process_tree(root_pid: int, *, kill: bool) -> None:
+    """Terminate (or kill) every descendant of ``root_pid``, then the root."""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    for pid in [*_descendant_pids(root_pid), root_pid]:
+        try:
+            if psutil is not None:
+                proc = psutil.Process(pid)
+                if kill:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            elif pid == root_pid:
+                os.kill(pid, signal.SIGTERM)
+        except Exception:  # noqa: BLE001 - already gone is fine.
+            continue
+
+
+def _process_group_alive(pgid: int) -> bool:
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        return False
+    try:
+        killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -90,14 +158,17 @@ def _process_group_alive(pgid: int) -> bool:
 
 
 def _kill_ui_group(ui: subprocess.Popen[bytes] | None, pgid: int | None) -> None:
-    """Best-effort SIGKILL of the UI group and leader, safe from any thread."""
-    if pgid is not None:
+    """Best-effort kill of the UI group/tree and leader, safe from any thread."""
+    killpg = getattr(os, "killpg", None)
+    if pgid is not None and killpg is not None:
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except ProcessLookupError:
             pass
         except OSError as exc:  # noqa: BLE001 - force-exit must continue.
             log.warning("engine_ui_group_kill_failed", pgid=pgid, error=str(exc))
+    elif ui is not None:
+        _signal_process_tree(ui.pid, kill=True)
     if ui is not None:
         try:
             if ui.poll() is None:
@@ -106,17 +177,37 @@ def _kill_ui_group(ui: subprocess.Popen[bytes] | None, pgid: int | None) -> None
             log.warning("engine_ui_leader_kill_failed", error=str(exc))
 
 
-def _terminate_ui(ui: subprocess.Popen[bytes], pgid: int) -> None:
-    """Stop the GUI's process group, even if its leader already exited.
+def _terminate_ui(ui: subprocess.Popen[bytes], pgid: int | None) -> None:
+    """Stop the GUI's process group/tree, even if its leader already exited.
 
     Streamlit runs in its own session (``start_new_session=True``). Gating the
     group signal on ``ui.poll() is None`` missed the case where the launcher
     process had exited while a worker it spawned still held the UI port — the
     leftover listener then blocked the next ``./start-engine.sh`` launch.
     """
-    for sig, timeout in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
+    killpg = getattr(os, "killpg", None)
+    if pgid is None or killpg is None:
+        # No process groups (Windows): terminate the tree, give it a grace
+        # period, then force-kill whatever still holds the UI port.
+        _signal_process_tree(ui.pid, kill=False)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            ui.poll()  # reap the leader so tree liveness reflects its children
+            if ui.poll() is not None and not _descendant_pids(ui.pid):
+                return
+            time.sleep(0.1)
+        _kill_ui_group(ui, pgid)
         try:
-            os.killpg(pgid, sig)
+            ui.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            log.warning("engine_ui_still_running", pid=ui.pid)
+        return
+    for sig, timeout in (
+        (signal.SIGTERM, 10.0),
+        (getattr(signal, "SIGKILL", signal.SIGTERM), 5.0),
+    ):
+        try:
+            killpg(pgid, sig)
         except ProcessLookupError:
             return
         deadline = time.monotonic() + timeout
@@ -704,6 +795,13 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
+    # Windows: Ctrl+Break is the console event that can target this process
+    # group alone (Ctrl+C broadcasts to every process sharing the console,
+    # and Popen.send_signal rejects SIGINT), so route SIGBREAK through the
+    # same graceful stop.
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        signal.signal(sigbreak, _handle_stop)
 
     # One watchdog for the process lifetime, not one Timer per signal. It exits
     # as soon as the graceful epilogue sets shutdown_complete.
@@ -774,7 +872,7 @@ def main() -> None:
         # parent left them holding the UI port after the engine exited.
         start_new_session=True,
     )
-    ui_pgid = os.getpgid(ui.pid)
+    ui_pgid = _ui_process_group_id(ui.pid)
 
     print(
         "\nSerpent Circle engine is up.\n"
@@ -861,7 +959,7 @@ def main() -> None:
         # Always signal the captured group, not just a live leader: a Streamlit
         # worker can outlive the launcher and keep the UI port bound. Do this
         # first so a later stuck close cannot keep port 8501 alive.
-        if ui is not None and ui_pgid is not None:
+        if ui is not None:
             _terminate_ui(ui, ui_pgid)
         _next_step("nightcrawler_close")
         # Clean up Night Crawler HTTP clients
