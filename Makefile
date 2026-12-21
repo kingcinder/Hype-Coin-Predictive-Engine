@@ -136,9 +136,11 @@ lint:
 # scripts/ is a namespace package (no __init__.py) whose modules are also
 # importable top-level, so plain `mypy scripts` dies on a duplicate-module
 # error; --explicit-package-bases pins the scripts.* naming instead.
+# deploy/oracle-vps/register-hooks.py joins by file path: its hyphenated
+# directory cannot be named as a package.
 typecheck:
 	mypy $(MYPY_PACKAGES)
-	mypy --explicit-package-bases scripts
+	mypy --explicit-package-bases scripts deploy/oracle-vps/register-hooks.py
 
 gate:
 	@set -e; \

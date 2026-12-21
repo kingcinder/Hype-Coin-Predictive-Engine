@@ -17,7 +17,12 @@ from __future__ import annotations
 
 import sys
 
-from data_lake.webhooks import DEFAULT_EVENT_TYPES, register_webhook
+from data_lake.webhooks import (
+    DEFAULT_EVENT_TYPES,
+    WebhookURLError,
+    register_webhook,
+    validate_webhook_url,
+)
 from storage import models
 from storage.database import SessionLocal
 
@@ -26,7 +31,15 @@ def main() -> int:
     if len(sys.argv) != 2:
         print("usage: register-hooks.py <webhook-url>", file=sys.stderr)
         return 2
-    url = sys.argv[1]
+    try:
+        # Validate (and normalize) before the existing-row lookup so a
+        # re-run finds the stored row instead of duplicating it, and so
+        # an SSRF-rejected URL is a clean error for the install script
+        # rather than an uncaught traceback.
+        url = validate_webhook_url(sys.argv[1])
+    except WebhookURLError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     with SessionLocal() as session:
         existing = (
