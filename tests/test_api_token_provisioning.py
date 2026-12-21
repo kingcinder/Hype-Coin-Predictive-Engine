@@ -35,7 +35,21 @@ def test_generates_token_once_and_writes_env_0600(tmp_path, monkeypatch):
     text = env_file.read_text(encoding="utf-8")
     assert f"ENGINE_API_TOKEN={token}" in text
     assert "ENV\n" in text  # unrelated lines preserved
-    assert stat.S_IMODE(os.stat(env_file).st_mode) == 0o600
+    if os.name == "nt":
+        # Windows has no POSIX modes (st_mode reports 0666); the owner-only
+        # guarantee is the ACL: no inherited entries, no broad principals.
+        import getpass
+        import subprocess
+
+        acl = subprocess.run(
+            ["icacls", str(env_file)], capture_output=True, text=True, timeout=30
+        ).stdout
+        assert "(I)" not in acl  # inheritance removed
+        assert getpass.getuser().lower() in acl.lower()
+        for broad in ("Everyone", "BUILTIN\\Users", "Authenticated Users"):
+            assert broad.lower() not in acl.lower()
+    else:
+        assert stat.S_IMODE(os.stat(env_file).st_mode) == 0o600
     assert os.environ["ENGINE_API_TOKEN"] == token
 
     # Second call reuses the stored token instead of rotating it.

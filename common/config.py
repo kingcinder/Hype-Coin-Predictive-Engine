@@ -871,14 +871,52 @@ class Settings(BaseSettings):
         return None
 
 
+def _restrict_secret_file(path: Path) -> None:
+    """Make a just-written secret file readable only by its owner.
+
+    POSIX: chmod 0600. Windows has no POSIX modes (``os.chmod`` only toggles
+    the read-only bit there, and ``st_mode`` reports 0666), so the equivalent
+    is an explicit ACL: drop inherited entries and grant full control only to
+    the current user, SYSTEM, and Administrators (the latter two can take
+    ownership of any local file regardless). Fails closed: if the ACL cannot
+    be applied, raise rather than leave a bearer token in a file whose
+    inherited ACL may grant other local users read access.
+    """
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    import getpass
+    import subprocess
+
+    user = getpass.getuser()
+    result = subprocess.run(
+        [
+            "icacls",
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            f"{user}:(F)",
+            "/grant:r",
+            "SYSTEM:(F)",
+            "/grant:r",
+            "Administrators:(F)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise OSError(f"could not restrict ACL on {path} (icacls exit {result.returncode})")
+
+
 def ensure_api_token(env_path: str | os.PathLike[str] = ".env") -> str | None:
     """First-run provisioning of ``ENGINE_API_TOKEN`` (H4).
 
     Returns ``None`` when the local-dev bypass is on. Otherwise returns the
     existing token (from the environment or ``env_path``), or generates one
-    once, writes it to ``env_path`` with mode 0600 and exports it to
-    ``os.environ`` before ``get_settings()`` is first called. The value is never
-    logged.
+    once, writes it to ``env_path`` owner-only (mode 0600 on POSIX, an
+    owner-only ACL on Windows) and exports it to ``os.environ`` before
+    ``get_settings()`` is first called. The value is never logged.
     """
     import os
     import secrets
@@ -907,7 +945,7 @@ def ensure_api_token(env_path: str | os.PathLike[str] = ".env") -> str | None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write("\n".join(kept) + "\n")
-    os.chmod(path, 0o600)
+    _restrict_secret_file(path)
     os.environ["ENGINE_API_TOKEN"] = token
     get_settings.cache_clear()
     return token
