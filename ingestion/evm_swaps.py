@@ -227,10 +227,13 @@ def _decode_swap_log(
         if len(data) < 2 + 64 * 4:
             return None
         words = [data[2 + 64 * i : 2 + 64 * (i + 1)] for i in range(4)]
-        amounts = [_parse_u256("0x" + word) for word in words]
-        if any(amount is None for amount in amounts):
-            return None
-        amount0_in, amount1_in, amount0_out, amount1_out = amounts  # type: ignore[misc]
+        amounts: list[int] = []
+        for word in words:
+            amount = _parse_u256("0x" + word)
+            if amount is None:
+                return None
+            amounts.append(amount)
+        amount0_in, amount1_in, amount0_out, amount1_out = amounts
         if base_is_token0:
             if amount0_out > 0 and amount1_in > 0:
                 return "buy", amount0_out, wallet_to
