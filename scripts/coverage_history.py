@@ -17,6 +17,7 @@ previous run (surfaces regressions in CI before merge).
 from __future__ import annotations
 
 import json
+import math
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +35,10 @@ def _read_coverage_pct() -> float:
     """Extract the total line-rate from a coverage.py XML report."""
     if not XML_PATH.exists():
         raise SystemExit(f"missing {XML_PATH} — run pytest with --cov-report=xml first")
-    root = ElementTree.parse(XML_PATH).getroot()
+    try:
+        root = ElementTree.parse(XML_PATH).getroot()
+    except (ElementTree.ParseError, ValueError) as exc:
+        raise SystemExit(f"malformed {XML_PATH}: {exc}") from exc
     # coverage 7.x: total is on the <coverage> root or a <summary> element.
     raw = root.get("line-rate")
     if raw is None:
@@ -42,7 +46,13 @@ def _read_coverage_pct() -> float:
         raw = summary.get("line-rate") if summary is not None else None
     if raw is None:
         raise SystemExit("coverage.xml has no line-rate — is it a coverage report?")
-    return float(raw) * 100.0
+    try:
+        rate = float(raw)
+    except ValueError:
+        raise SystemExit(f"coverage.xml line-rate is not a number: {raw!r}") from None
+    if not math.isfinite(rate):
+        raise SystemExit(f"coverage.xml line-rate is not finite: {raw!r}")
+    return rate * 100.0
 
 
 def _load_history() -> list[dict[str, object]]:
@@ -52,7 +62,22 @@ def _load_history() -> list[dict[str, object]]:
         data = json.loads(HISTORY_PATH.read_text())
     except (json.JSONDecodeError, OSError):
         return []
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    # Drop non-dict entries (hand-edited / legacy history) so callers can
+    # rely on .get(); entries with unusable pct values are filtered later.
+    return [entry for entry in data if isinstance(entry, dict)]
+
+
+def _pct_value(value: object) -> float | None:
+    """Coerce a stored history ``pct`` to a finite float, or None if unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        pct = float(value)
+    except ValueError:
+        return None
+    return pct if math.isfinite(pct) else None
 
 
 def _render_svg(points: list[tuple[str, float]]) -> str:
@@ -101,7 +126,7 @@ def _render_svg(points: list[tuple[str, float]]) -> str:
 def main() -> int:
     pct = _read_coverage_pct()
     history = _load_history()
-    previous = history[0].get("pct") if history else None
+    previous = _pct_value(history[0].get("pct")) if history else None
     history.insert(
         0,
         {
@@ -111,10 +136,18 @@ def main() -> int:
     )
     history = history[:MAX_POINTS]
 
+    points = [
+        (str(h.get("date", "")), pct_value)
+        for h in reversed(history)
+        if (pct_value := _pct_value(h.get("pct"))) is not None
+    ]
+    # Render before writing anything, so a bad history entry can never
+    # leave history.json advanced while trend.svg stays stale.
+    trend = _render_svg(points)
+
     COVERAGE_DIR.mkdir(parents=True, exist_ok=True)
     HISTORY_PATH.write_text(json.dumps(history, indent=2) + "\n")
-    points = [(str(h.get("date", "")), float(h.get("pct", 0))) for h in reversed(history)]
-    TREND_PATH.write_text(_render_svg(points))
+    TREND_PATH.write_text(trend)
 
     if previous is not None and pct < previous - 10.0:
         print(f"coverage dropped {previous - pct:.1f}pp since last run", file=sys.stderr)
