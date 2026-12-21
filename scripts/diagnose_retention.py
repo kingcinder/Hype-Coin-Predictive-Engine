@@ -90,7 +90,7 @@ def _db_lock_held(path: str) -> bool:
     except OSError:
         return False
     try:
-        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
+        if sys.platform == "win32":  # pragma: no cover - exercised on Windows hosts.
             import msvcrt
 
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
