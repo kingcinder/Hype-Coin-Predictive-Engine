@@ -1,12 +1,28 @@
 from __future__ import annotations
 
+import socket
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
 import ui.api_client
+import ui.live
 from ui.app import NAV_SECTIONS
 from ui.health_diagnostics_view import _format_timestamp, _weight_evolution_figure
+
+
+def _refused_api_url() -> str:
+    """Loopback URL whose port refuses connections (API-down stand-in).
+
+    Port 9 is not a safe stand-in: hosts running a discard service accept
+    the connection and never reply, so every API call burns its full read
+    timeout instead of failing fast.
+    """
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return f"http://127.0.0.1:{port}"
 
 
 def test_health_timestamp_accepts_numeric_api_value() -> None:
@@ -29,7 +45,10 @@ def test_weight_evolution_chart_accepts_mixed_null_history() -> None:
 
 
 def test_sidebar_selection_switches_the_active_view(monkeypatch) -> None:
-    monkeypatch.setattr(ui.api_client, "API_BASE_URL", "http://127.0.0.1:9")
+    dead_api = _refused_api_url()
+    monkeypatch.setattr(ui.api_client, "API_BASE_URL", dead_api)
+    monkeypatch.setattr(ui.live, "API_BASE_URL", dead_api)
+    monkeypatch.setattr(ui.api_client, "_api_down_until", 0.0)
     app = AppTest.from_file(Path(__file__).parents[1] / "ui" / "app.py", default_timeout=30).run()
 
     for section_index, (_, views) in enumerate(NAV_SECTIONS):
