@@ -472,10 +472,22 @@ SessionLocal = sessionmaker(bind=engine)
 with SessionLocal() as session:
     v1_samples = ForecastEngine()._collect_samples(session, decision_ts)
     assembly = EventForecastEngine()._collect_event_samples(session, decision_ts)
-vmhwm_kb = 0
-for line in open("/proc/self/status"):
-    if line.startswith("VmHWM:"):
-        vmhwm_kb = int(line.split()[1])
+def _peak_rss_kb() -> int:
+    # Peak resident set size of this subprocess. Linux: VmHWM from
+    # /proc. Windows: psutil's peak working set (the same quantity).
+    if sys.platform.startswith("linux"):
+        for line in open("/proc/self/status"):
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+        return 0
+    import psutil
+
+    info = psutil.Process().memory_info()
+    peak = getattr(info, "peak_wset", info.rss)
+    return int(peak) // 1024
+
+
+vmhwm_kb = _peak_rss_kb()
 print(
     json.dumps(
         {

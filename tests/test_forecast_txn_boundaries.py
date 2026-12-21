@@ -27,6 +27,7 @@ Two proofs live here:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -333,7 +334,55 @@ def test_forecast_pass_output_matches_golden(session) -> None:
         GOLDEN_PATH.write_text(json.dumps(dump, indent=1, sort_keys=True))
         return
     golden = json.loads(GOLDEN_PATH.read_text())
-    assert dump == golden
+    _assert_dump_matches(dump, golden)
+
+
+def _assert_dump_matches(dump: object, golden: object, path: str = "$") -> None:
+    """Exact structural equality, float-tolerant for numeric leaves.
+
+    The golden was generated on Linux; HistGBM training sums floats in
+    BLAS order, so a metric can differ in the last ULP across platforms
+    (observed: event.hours_to_peak_mae_hours 17.879967972765858 on
+    Linux vs ...585 on Windows). The equivalence this test pins is
+    "the txn-boundary refactor changed no pass output", so numeric
+    leaves compare with a tight relative tolerance while every
+    structural fact (rows, keys, counts, labels) stays exact.
+    """
+    if isinstance(golden, dict):
+        assert isinstance(dump, dict), f"{path}: expected dict, got {type(dump)}"
+        assert dump.keys() == golden.keys(), (
+            f"{path}: keys differ: {sorted(dump.keys())} vs {sorted(golden.keys())}"
+        )
+        for key in golden:
+            _assert_dump_matches(dump[key], golden[key], f"{path}.{key}")
+        return
+    if isinstance(golden, list):
+        assert isinstance(dump, list), f"{path}: expected list, got {type(dump)}"
+        assert len(dump) == len(golden), f"{path}: length {len(dump)} != {len(golden)}"
+        for i, (d_item, g_item) in enumerate(zip(dump, golden, strict=True)):
+            _assert_dump_matches(d_item, g_item, f"{path}[{i}]")
+        return
+    d_num = _as_float(dump)
+    g_num = _as_float(golden)
+    if d_num is not None and g_num is not None:
+        assert math.isclose(d_num, g_num, rel_tol=1e-9, abs_tol=1e-12), (
+            f"{path}: {dump!r} != {golden!r} (beyond float tolerance)"
+        )
+        return
+    assert dump == golden, f"{path}: {dump!r} != {golden!r}"
+
+
+def _as_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
 
 
 def test_writers_interleave_throughout_forecast_pass(session, monkeypatch) -> None:
