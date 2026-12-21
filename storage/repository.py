@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import and_, desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from common.time import ensure_utc, utc_now
@@ -750,8 +751,36 @@ def record_health(
         state=state,
         message=message,
     )
-    session.add(row)
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(row)
+            session.flush()
+    except IntegrityError:
+        # (component, ts) is unique, and two health writes for one component
+        # can land in the same clock tick: Windows datetime.now() granularity
+        # is ~15ms, so back-to-back passes (e.g. the calibration-gap check,
+        # which records a row every pass) collide deterministically there.
+        # Health telemetry must never crash the path recording it, so merge
+        # into the row that won the tick: same component, same instant, the
+        # latest state wins. The savepoint rollback leaves the caller's
+        # transaction intact.
+        if row in session.new:
+            session.expunge(row)
+        existing = session.scalar(
+            select(models.SystemHealth).where(
+                models.SystemHealth.component == component,
+                models.SystemHealth.ts == row.ts,
+            )
+        )
+        if existing is None:
+            raise
+        existing.freshness_sec = freshness_sec
+        existing.lag_sec = lag_sec
+        existing.error_count = error_count
+        existing.state = state
+        existing.message = message
+        session.flush()
+        return existing
     return row
 
 

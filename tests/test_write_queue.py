@@ -289,6 +289,33 @@ def test_record_health_routes_through_queue(session_factory):
         session.commit()
 
 
+def test_record_health_same_tick_write_merges(session_factory):
+    """Two writes for one component in the same clock tick share a ts.
+
+    (component, ts) is unique and Windows datetime.now() granularity is
+    ~15ms, so back-to-back health writes collide there. The second write
+    must merge into the first row (latest state wins) instead of raising
+    IntegrityError into the caller.
+    """
+    ts = utc_now()
+    with session_factory() as session:
+        first = record_health(session, component="tick-probe", state="ok", ts=ts)
+        second = record_health(
+            session, component="tick-probe", state="red", message="later", error_count=1, ts=ts
+        )
+        assert first is not None and second is not None
+        assert second.id == first.id
+        session.commit()
+    with session_factory() as session:
+        rows = session.scalars(
+            select(models.SystemHealth).where(models.SystemHealth.component == "tick-probe")
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].state == "red"
+    assert rows[0].message == "later"
+    assert rows[0].error_count == 1
+
+
 def test_queued_write_uses_singleton(session_factory):
     start_write_queue(session_factory=session_factory)
     try:
