@@ -331,7 +331,7 @@ def _seed_parity_in_session(session: Session, decision_ts: datetime) -> dict[str
 
     def observe_market(
         observed: datetime, price: float, volume: float, buys: int, sells: int, liquidity: float
-    ) -> object:
+    ) -> models.RawEvidenceItem:
         """Write one market observation to both paths: evidence + snapshots."""
         nonlocal evidence_rows
         raw = store_raw_evidence(

@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -75,7 +76,7 @@ def archive_merge_lock(root: Path | str, timeout: float | None = None) -> Iterat
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = None if timeout is None else time.monotonic() + timeout
     with open(path, "a+b") as fh:
-        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
+        if sys.platform == "win32":  # pragma: no cover - exercised on Windows hosts.
             import msvcrt
 
             # msvcrt locks a byte range starting at the current position.

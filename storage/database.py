@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -153,7 +154,7 @@ def acquire_sqlite_writer_lock(settings: Settings | None = None) -> int | None:
     try:
         if os.path.getsize(lock_path) == 0:
             os.write(fd, b"lock")
-        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
+        if sys.platform == "win32":  # pragma: no cover - exercised on Windows hosts.
             import msvcrt
 
             # msvcrt locks from the current position: the b"lock" write

@@ -54,7 +54,7 @@ def _archive_merge_lock(timeout: float):
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     with open(path, "a+b") as fh:
-        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
+        if sys.platform == "win32":  # pragma: no cover - exercised on Windows hosts.
             import msvcrt
 
             # Must mirror ops/archive.py: lock byte 0 (after ensuring the

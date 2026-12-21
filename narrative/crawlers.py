@@ -44,7 +44,10 @@ def _rss_published(entry: Any) -> datetime | None:
     parsed = getattr(entry, "published_parsed", None)
     if parsed is not None:
         try:
-            return datetime(*parsed[:6], tzinfo=UTC)
+            # Unpack explicitly: datetime(*parsed[:6], tzinfo=UTC) is
+            # rejected by mypy (an Any unpack may carry a 7th tzinfo arg).
+            year, month, day, hour, minute, second = parsed[:6]
+            return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
         except (TypeError, ValueError):
             pass
     raw = getattr(entry, "published", None)
