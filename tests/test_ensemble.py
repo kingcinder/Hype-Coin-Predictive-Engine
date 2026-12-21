@@ -219,16 +219,21 @@ def _patch_session_scope(monkeypatch, scope) -> None:
 
 
 def test_load_from_db_failure_falls_back_to_defaults(monkeypatch) -> None:
-    """A DB error on load keeps default weights and does not retry per call.
+    """A DB error on load keeps default weights and starts the cooldown.
 
     Connection establishment is bounded by the engine connect_timeout (see
     test_database_connect_timeout.py), so this except-path is reached in
     seconds when Postgres is down; the load must then degrade to defaults
-    instead of breaking scoring.
+    instead of breaking scoring.  The state is NOT marked loaded: the
+    load retries after the cooldown so a DB that returns mid-process is
+    picked up, but repeat calls inside the cooldown must not re-attempt
+    (each attempt costs a bounded connect).
     """
+    attempts: list[int] = []
 
     @contextmanager
     def _raising_scope():
+        attempts.append(1)
         raise RuntimeError("connection refused")
         yield  # pragma: no cover - unreachable, keeps the generator shape
 
@@ -236,7 +241,11 @@ def test_load_from_db_failure_falls_back_to_defaults(monkeypatch) -> None:
     engine = EnsembleEngine()
     engine._load_from_db()
     assert engine._current_weights == _DEFAULTS
-    assert engine._persisted is True
+    assert engine._persisted is False
+    assert engine._db_unavailable_until > time.monotonic()
+    # Inside the cooldown the load is a no-op, not another connect attempt.
+    engine._load_from_db()
+    assert len(attempts) == 1
 
 
 class _FakeSession:
@@ -291,3 +300,138 @@ def test_load_from_db_valid_stored_weights_are_loaded(monkeypatch) -> None:
     engine = EnsembleEngine()
     engine._load_from_db()
     assert engine._current_weights == stored
+
+
+# ---------------------------------------------------------------------------
+# DB-unavailable cooldown (load retry, save skip, persist force, merge)
+# ---------------------------------------------------------------------------
+
+
+def test_get_weights_db_down_pays_one_connect_attempt(monkeypatch) -> None:
+    """DB-down first get_weights must not pay load + save connect attempts.
+
+    The recalibrate-triggered save used to run right after the failed
+    load, doubling the bounded connect cost (~21s vs ~11s).  The cooldown
+    skips that save, and repeat calls inside the cooldown stay free.
+    """
+    attempts: list[int] = []
+
+    @contextmanager
+    def _raising_scope():
+        attempts.append(1)
+        raise RuntimeError("connection refused")
+        yield  # pragma: no cover - unreachable, keeps the generator shape
+
+    _patch_session_scope(monkeypatch, _raising_scope)
+    engine = EnsembleEngine()
+    weights = engine.get_weights()
+    assert len(attempts) == 1  # the load only; the save was skipped
+    assert set(weights) == {"rule", "ml", "heuristic"}
+    engine.get_weights()
+    assert len(attempts) == 1  # cooldown: no retry yet
+
+
+def test_load_retries_after_cooldown_and_recovers(monkeypatch) -> None:
+    """Once the cooldown expires, a returned DB's stored weights load."""
+    from types import SimpleNamespace
+
+    stored = {"rule": 0.6, "ml": 0.25, "heuristic": 0.15}
+    state = SimpleNamespace(
+        current_weights=dict(stored),
+        scorer_accuracy={},
+        calibration_buckets={},
+        total_predictions=7,
+    )
+
+    @contextmanager
+    def _raising_scope():
+        raise RuntimeError("connection refused")
+        yield  # pragma: no cover - unreachable, keeps the generator shape
+
+    _patch_session_scope(monkeypatch, _raising_scope)
+    engine = EnsembleEngine()
+    engine._load_from_db()
+    assert engine._persisted is False
+
+    _patch_session_scope(monkeypatch, _scope_returning(state))
+    engine._db_unavailable_until = 0.0  # cooldown expired
+    engine._load_from_db()
+    assert engine._persisted is True
+    assert engine._current_weights == stored
+
+
+def test_late_load_merges_session_outcomes(monkeypatch) -> None:
+    """Outcomes recorded during an outage merge with the stored history.
+
+    Neither side may be discarded: the stored counts come from earlier
+    processes, the in-memory counts from this one.  Weights recompute
+    from the merged accuracy on the next get_weights().
+    """
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(
+        current_weights={"rule": 0.6, "ml": 0.25, "heuristic": 0.15},
+        scorer_accuracy={
+            "rule": {"correct_predictions": 10, "total_predictions": 20},
+        },
+        calibration_buckets={"rule": {"80": [5, 4]}},
+        total_predictions=20,
+    )
+
+    @contextmanager
+    def _raising_scope():
+        raise RuntimeError("connection refused")
+        yield  # pragma: no cover - unreachable, keeps the generator shape
+
+    _patch_session_scope(monkeypatch, _raising_scope)
+    engine = EnsembleEngine()
+    engine._load_from_db()  # DB down: cooldown starts
+    for _ in range(3):
+        engine.record_outcome("rule", "GREEN", "positive", confidence=85, weight=1.0)
+
+    _patch_session_scope(monkeypatch, _scope_returning(state))
+    engine._db_unavailable_until = 0.0  # cooldown expired
+    engine._load_from_db()
+
+    assert engine._persisted is True
+    rule = engine._accuracy["rule"]
+    assert rule.total_predictions == 23  # 20 stored + 3 session
+    assert rule.correct_predictions == 13  # 10 stored + 3 session
+    assert rule.calibration_buckets[80] == (8, 7)  # (5,4) stored + (3,3) session
+    # Stored weights are not adopted over session outcomes; recalibration
+    # from the merged accuracy is forced instead.
+    assert engine._current_weights == _DEFAULTS
+    assert engine._last_recalibrate == 0.0
+    weights = engine.get_weights()
+    assert weights["rule"] > weights["ml"]  # merged rule accuracy leads
+
+
+def test_flush_skipped_in_cooldown_but_persist_forces(session, monkeypatch) -> None:
+    """During the cooldown a flush writes nothing; persist() still writes.
+
+    End-to-end on the real DB fixture: load fails (cooldown), the DB
+    "returns", a threshold flush must still skip (and keep its dirty
+    counter), then an explicit persist() clears the cooldown, loads,
+    and durably writes the accumulated outcomes.
+    """
+
+    @contextmanager
+    def _raising_scope():
+        raise RuntimeError("connection refused")
+        yield  # pragma: no cover - unreachable, keeps the generator shape
+
+    _patch_session_scope(monkeypatch, _raising_scope)
+    engine = EnsembleEngine()
+    engine._load_from_db()
+    assert engine._persisted is False
+
+    _patch_db_session(monkeypatch, session)  # DB is back
+    _record(engine, _THRESHOLD)
+    assert engine._pending_outcomes == _THRESHOLD  # flush skipped, counter kept
+    assert _read_state_fresh(session) is None
+
+    engine.persist()
+    state = _read_state_fresh(session)
+    assert state is not None
+    assert state.total_predictions == _THRESHOLD
+    assert engine._pending_outcomes == 0

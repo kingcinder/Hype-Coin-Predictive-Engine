@@ -71,6 +71,16 @@ _FLUSH_INTERVAL_SECONDS = 300.0  # 5 minutes
 # threshold.
 _FLUSH_RETRY_BACKOFF_SECONDS = 30.0
 
+# When a DB load or save fails, skip further DB attempts for this long.
+# A failed load at startup otherwise still pays a second bounded connect
+# attempt in the recalibrate-triggered save (~21s total DB-down latency
+# vs ~11s for the load alone), and a save that keeps failing would stall
+# every flush window.  An explicit persist() clears the cooldown and
+# always attempts.  After the cooldown the load is retried, so a DB that
+# comes back mid-process is picked up instead of the ensemble running on
+# defaults (and later overwriting the stored state) for the process life.
+_DB_UNAVAILABLE_COOLDOWN_SECONDS = 60.0
+
 
 @dataclass
 class EnsembleScore:
@@ -157,10 +167,20 @@ class EnsembleEngine:
         # Timestamp of the last save *attempt* (success or failure) for the
         # retry backoff.
         self._last_flush_attempt = 0.0
+        # Monotonic deadline before which DB load/save attempts are
+        # skipped after a failure (see _DB_UNAVAILABLE_COOLDOWN_SECONDS).
+        self._db_unavailable_until = 0.0
 
     def _load_from_db(self) -> None:
-        """Load persisted weights from the database if available."""
+        """Load persisted weights from the database if available.
+
+        A failed load does NOT mark the state as loaded: it starts the
+        DB-unavailable cooldown, and the load is retried once the
+        cooldown expires so a DB that returns mid-process is picked up.
+        """
         if self._persisted:
+            return
+        if time.monotonic() < self._db_unavailable_until:
             return
         try:
             from sqlalchemy import select
@@ -171,6 +191,14 @@ class EnsembleEngine:
             with session_scope() as session:
                 state = session.scalar(select(EnsembleState).limit(1))
                 if state is not None:
+                    # Outcomes recorded while the DB was unavailable live
+                    # only in memory; the stored counts come from earlier
+                    # processes, so merge them additively instead of
+                    # discarding either side.  With no session outcomes
+                    # yet, adopt the stored state verbatim.
+                    has_session_outcomes = any(
+                        acc.total_predictions > 0 for acc in self._accuracy.values()
+                    )
                     # Validate before trusting: a stored dict missing a key
                     # (partial write, schema drift) would otherwise surface
                     # as a KeyError inside blend() on the scoring path.
@@ -182,34 +210,65 @@ class EnsembleEngine:
                             "ensemble_weights_stored_invalid",
                             weights=state.current_weights,
                         )
-                    else:
+                    elif not has_session_outcomes:
                         self._current_weights = coerced
                     for name, acc_data in (state.scorer_accuracy or {}).items():
                         if name in self._accuracy:
-                            self._accuracy[name].correct_predictions = acc_data.get(
-                                "correct_predictions", 0
-                            )
-                            self._accuracy[name].total_predictions = acc_data.get(
-                                "total_predictions", 0
-                            )
+                            if has_session_outcomes:
+                                self._accuracy[name].correct_predictions += acc_data.get(
+                                    "correct_predictions", 0
+                                )
+                                self._accuracy[name].total_predictions += acc_data.get(
+                                    "total_predictions", 0
+                                )
+                            else:
+                                self._accuracy[name].correct_predictions = acc_data.get(
+                                    "correct_predictions", 0
+                                )
+                                self._accuracy[name].total_predictions = acc_data.get(
+                                    "total_predictions", 0
+                                )
                     # Restore calibration buckets
                     for name, buckets in (state.calibration_buckets or {}).items():
                         if name in self._accuracy:
-                            self._accuracy[name].calibration_buckets = {
-                                int(k): tuple(v) for k, v in buckets.items()
-                            }
+                            if has_session_outcomes:
+                                merged = dict(self._accuracy[name].calibration_buckets)
+                                for key, value in buckets.items():
+                                    bucket = int(key)
+                                    count, correct_count = merged.get(bucket, (0, 0))
+                                    merged[bucket] = (
+                                        count + int(value[0]),
+                                        correct_count + int(value[1]),
+                                    )
+                                self._accuracy[name].calibration_buckets = merged
+                            else:
+                                self._accuracy[name].calibration_buckets = {
+                                    int(k): tuple(v) for k, v in buckets.items()
+                                }
+                    if has_session_outcomes:
+                        # Recompute weights from the merged accuracy on the
+                        # next get_weights() instead of keeping weights
+                        # derived from this session's outcomes alone.
+                        self._last_recalibrate = 0.0
                     log.info(
                         "ensemble_weights_loaded",
                         weights=self._current_weights,
                         total_predictions=state.total_predictions,
+                        merged_session_outcomes=has_session_outcomes,
                     )
         except Exception as exc:  # noqa: BLE001
             # DB not available yet — use defaults. Connection establishment
             # is bounded by the engine's connect_timeout, so this fallback
             # is reached in seconds, not after an OS-level TCP hang. Log it:
-            # a silently-defaulting ensemble is otherwise invisible.
+            # a silently-defaulting ensemble is otherwise invisible.  The
+            # cooldown keeps the recalibrate-triggered save (and repeat
+            # loads) from paying a second connect attempt right away; the
+            # load retries after it expires.
             log.warning("ensemble_weights_load_failed", error=str(exc))
+            self._db_unavailable_until = time.monotonic() + _DB_UNAVAILABLE_COOLDOWN_SECONDS
+            return
         self._persisted = True
+        self._db_unavailable_until = 0.0
 
     def _save_to_db(self) -> bool:
         """Persist current weights and scorer accuracy to the database.
@@ -219,6 +278,17 @@ class EnsembleEngine:
         reset so the next flush starts from a clean slate; on failure the
         counters stay intact for a later retry (gated by the backoff).
         """
+        # Never overwrite stored state we have not read: if the load has
+        # not succeeded yet, attempt it first (a no-op inside the DB
+        # cooldown).  Still unloaded means the DB is unavailable, so skip
+        # the save instead of paying a second connect attempt — or, worse,
+        # clobbering the stored weights with defaults once the DB returns.
+        if not self._persisted:
+            self._load_from_db()
+            if not self._persisted:
+                return False
+        if time.monotonic() < self._db_unavailable_until:
+            return False
         try:
             from sqlalchemy import select
 
@@ -280,6 +350,7 @@ class EnsembleEngine:
                 session.commit()
         except Exception as exc:  # noqa: BLE001
             log.warning("ensemble_weights_save_failed", error=str(exc))
+            self._db_unavailable_until = time.monotonic() + _DB_UNAVAILABLE_COOLDOWN_SECONDS
             return False  # DB persistence is best-effort
         # Only reset the dirty-flag state on a successful save, so a failed
         # write leaves the counters intact for the next flush attempt.
@@ -289,6 +360,7 @@ class EnsembleEngine:
         self._pending_outcomes = 0
         self._last_flush = time.monotonic()
         self._last_flush_attempt = 0.0
+        self._db_unavailable_until = 0.0
         return True
 
     def _maybe_flush(self) -> None:
@@ -319,6 +391,9 @@ class EnsembleEngine:
         latest weights are saved even if the hourly recalibration
         hasn't fired yet.
         """
+        # An explicit persist always attempts, cooldown or not (the save
+        # still loads first if needed, so it cannot clobber unread state).
+        self._db_unavailable_until = 0.0
         self._save_to_db()
 
     def get_weights(self) -> dict[str, float]:
