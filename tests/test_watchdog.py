@@ -227,8 +227,8 @@ def test_disk_space_check_records_warning_and_critical_states(session, monkeypat
     monkeypatch.setattr(watchdog, "get_settings", lambda: settings)
 
     def set_used_pct(pct: int) -> None:
-        stat = SimpleNamespace(f_blocks=100, f_frsize=1, f_bavail=100 - pct)
-        monkeypatch.setattr(watchdog.os, "statvfs", lambda _path: stat)
+        usage = SimpleNamespace(total=100, used=pct, free=100 - pct)
+        monkeypatch.setattr(watchdog.shutil, "disk_usage", lambda _path: usage)
 
     set_used_pct(86)
     warning = check_disk_space(session)
@@ -253,15 +253,15 @@ def test_disk_space_check_skips_unreadable_paths_and_non_session_health(monkeypa
             database_url="sqlite:///tmp/engine.db", archive_local_dir="/archive"
         ),
     )
-    calls = iter([OSError("missing mount"), SimpleNamespace(f_blocks=0, f_frsize=1, f_bavail=0)])
+    calls = iter([OSError("missing mount"), SimpleNamespace(total=0, used=0, free=0)])
 
-    def statvfs(_path):
+    def disk_usage(_path):
         value = next(calls)
         if isinstance(value, OSError):
             raise value
         return value
 
-    monkeypatch.setattr(watchdog.os, "statvfs", statvfs)
+    monkeypatch.setattr(watchdog.shutil, "disk_usage", disk_usage)
 
     result = check_disk_space(object())
 

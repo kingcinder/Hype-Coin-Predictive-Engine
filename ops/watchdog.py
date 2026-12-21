@@ -12,7 +12,7 @@ Called once per scan iteration from the main engine loop.
 
 from __future__ import annotations
 
-import os
+import shutil
 import threading
 import time
 from collections.abc import Callable
@@ -106,9 +106,13 @@ def check_disk_space(session: object) -> dict[str, float]:
         ("archive", settings.archive_local_dir),
     ]:
         try:
-            stat = os.statvfs(str(Path(path_str).parent))
-            total = stat.f_blocks * stat.f_frsize
-            free = stat.f_bavail * stat.f_frsize
+            # shutil.disk_usage is the cross-platform statvfs: os.statvfs does
+            # not exist on Windows, where this raised AttributeError (not an
+            # OSError, so the guard below never caught it) on every tick.
+            # Its total/free match f_blocks*f_frsize / f_bavail*f_frsize.
+            usage = shutil.disk_usage(str(Path(path_str).parent))
+            total = usage.total
+            free = usage.free
             used = total - free
             pct = (used / total * 100.0) if total > 0 else 0.0
             results[f"{label}_pct"] = round(pct, 1)
