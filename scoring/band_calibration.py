@@ -320,14 +320,15 @@ def refresh_phase_confidence(
             skipped += 1
             continue
         survived = 1 if survived_flag else 0
-        for table, key in (
-            (cells, (band, phase)),
-            (phase_totals, phase),
-            (band_totals, band),
-        ):
-            bucket = table.setdefault(key, [0, 0])
-            bucket[0] += survived
-            bucket[1] += 1
+        cell_bucket = cells.setdefault((band, phase), [0, 0])
+        cell_bucket[0] += survived
+        cell_bucket[1] += 1
+        phase_bucket = phase_totals.setdefault(phase, [0, 0])
+        phase_bucket[0] += survived
+        phase_bucket[1] += 1
+        band_bucket = band_totals.setdefault(band, [0, 0])
+        band_bucket[0] += survived
+        band_bucket[1] += 1
 
     def _level_value(band: RiskBand, phase: int) -> tuple[float, str]:
         cell = cells.get((band, phase))

@@ -182,6 +182,19 @@ def test_compute_scores_uses_phase_map_when_installed() -> None:
         set_phase_confidence(None)
 
 
+def test_compute_scores_non_finite_phase_falls_back_to_band_map() -> None:
+    # int(float("inf")) raises OverflowError (not ValueError); a non-finite
+    # lifecycle_phase feature must degrade to the band map, not crash scoring.
+    try:
+        set_phase_confidence({(band, phase): 42.0 for band in RiskBand for phase in range(6)})
+        for bad_phase in (float("inf"), float("-inf"), float("nan")):
+            result = compute_scores({"lifecycle_phase": bad_phase}, [])
+            assert result.confidence_source != "phase-calibrated"
+            assert result.confidence != 42.0
+    finally:
+        set_phase_confidence(None)
+
+
 def test_compute_scores_falls_back_without_phase_map() -> None:
     set_phase_confidence(None)
     set_band_confidence(dict(FALLBACK_BAND_CONFIDENCE))

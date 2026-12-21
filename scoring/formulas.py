@@ -179,12 +179,14 @@ def compute_scores(
     phase_map = phase_confidence_map()
     phase_rank: int | None = None
     if phase_map is not None:
-        try:
-            phase_rank = int(float(features.get("lifecycle_phase")))
-        except (TypeError, ValueError):
-            phase_rank = None
+        phase_feature = features.get("lifecycle_phase")
+        if phase_feature is not None:
+            try:
+                phase_rank = int(phase_feature)
+            except (TypeError, ValueError, OverflowError):
+                phase_rank = None
     phase_calibrated = phase_map is not None and phase_rank is not None
-    if phase_calibrated:
+    if phase_map is not None and phase_rank is not None:
         raw_confidence = phase_map.get(
             (risk_assessment.band, phase_rank),
             band_confidence_map().get(risk_assessment.band, 50.0),
