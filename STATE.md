@@ -3461,3 +3461,62 @@ Test expectations re-derived (each marked RE-DERIVED in place):
   warnings); Oracle trial-content retrieval deadline 2026-12-22;
   pillow/streamlit upgrade; `reports/` + `.freebuff/project-id`
   tracked-despite-gitignore decision.
+
+## THREE-WAY MERGE (GITHUB + CODYPc + MUSE BRANCH) — 2026-12-21
+
+- **Merge:** GitHub main `0597bbf` merged into `muse/recursive-improvements`
+  (25 local Windows-robustness/type-safety commits atop `569c75e`) at merge
+  commit `b0f0e80`. Six content conflicts resolved preserving both intents:
+  `narrative/crawlers.py` + `ingestion/evm_swaps.py` kept the muse spelling
+  (both sides fixed the same mypy issue; muse's is ValueError-safe where
+  GitHub's indexed unpack would raise IndexError); `features/lake.py` +
+  `scoring/band_calibration.py` took GitHub (rename + `drawdown_from_24h_peak`;
+  `v3_bounded` default); `scoring/formulas.py` took GitHub's mission reframe
+  plus the muse `OverflowError` guard (non-finite `lifecycle_phase` no longer
+  crashes `compute_scores`); `ingestion/service.py` took GitHub (fast lane,
+  website probes, decision snapshots) with the muse `_first_buy_pools_by_chain`
+  split re-applied (GitHub's counter-merge loop would dict+int crash on a
+  nested counter). Auto-merged and verified: Makefile mypy gate (ui package +
+  scripts/register-hooks via `--explicit-package-bases`), `common/config.py`
+  (Postgres connect timeout + event horizons), `scoring/engine.py`,
+  `storage/repository.py` (same-tick health-write merge),
+  `tests/test_phase_confidence.py`.
+- **Follow-up fix commits:** `f126df9` type-cleans four GitHub scripts under
+  the scripts mypy gate (20 errors, behavior-preserving); `492bc78` makes two
+  GitHub forecast tests platform-robust on Windows (psutil peak-RSS instead
+  of `/proc/self/status`; golden comparison structurally exact with 1e-9
+  float tolerance — one metric differed in the last ULP across BLAS
+  platforms; golden file unchanged).
+- **codypc working-tree reconciliation:** all 40 code files (32 modified + 8
+  untracked; `serpent.db*` data files excluded, secrets never read) diffed
+  three-way (base `569c75e` vs PC vs merged). Verdict: every file identical
+  (CRLF-only) or superseded by GitHub main — the 2026-11-28 three-source
+  reconciliation already absorbed the PC v3 wave, and GitHub's mission work
+  evolved it further (event-based label horizons 1008h/1056h, retention
+  Rules 6/7 + `MISSION_LABEL_TYPES`, outcome re-record correction,
+  entry-transition alerting). No PC-unique content required merging;
+  `data_lake_dense_label_forward_hours` stays removed (pinned by
+  `tests/test_config_event_horizon.py`). Cody's checkout was never modified;
+  its 53 uncommitted changes are now redundant against merged main.
+- **VPS:** per the 2026-12-18 reconciliation above, nothing VPS-unique
+  remains outside GitHub main (six fixes + backfill-prep in PR #12;
+  `ingestion/service.py` +6-line deviation documented). The VPS instance is
+  left to die per operator direction 2026-12-21; its DB backup on codypc D:
+  is verified separately. The VPS was not contacted.
+- **Mission adjudication:** per `docs/mission-refactor-2026-11-28.md` —
+  entry "catch new moons", exit "reap the harvest moon" (executable value
+  EV(t,Q), Captured Fraction, staged ladders, 10–15% depth pacing);
+  collapse prediction is an exit-timing input only, never a veto or success
+  criterion; GREEN means "no exit signal yet". Where PC working-tree
+  semantics encoded the older safety-filter framing and GitHub encoded
+  mission semantics, GitHub won; no either/or needed an operator call.
+- **Verification:** full suite 1,990 passed / 21 skipped / 0 failed
+  (Windows, merged tree at `492bc78`); mypy gate 223 package files
+  + 37 scripts files clean; ruff check + format clean; pre-commit all hooks
+  pass; broken-import / declared-deps / lock-sync guards pass.
+  `[verified 2026-12-21]`
+- **Landing:** the merged branch fast-forwards both GitHub main (`0597bbf`
+  ancestor) and local main (`569c75e` ancestor). Push to GitHub main and
+  deletion of `muse/recursive-improvements` follow per operator direction
+  2026-12-21; the resumed improvement loop stays local-only afterward.
+
