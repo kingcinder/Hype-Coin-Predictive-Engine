@@ -171,7 +171,19 @@ class EnsembleEngine:
             with session_scope() as session:
                 state = session.scalar(select(EnsembleState).limit(1))
                 if state is not None:
-                    self._current_weights = dict(state.current_weights)
+                    # Validate before trusting: a stored dict missing a key
+                    # (partial write, schema drift) would otherwise surface
+                    # as a KeyError inside blend() on the scoring path.
+                    # Invalid weights keep the defaults; the accuracy and
+                    # calibration data below still load.
+                    coerced = coerce_weights(state.current_weights)
+                    if coerced is None:
+                        log.warning(
+                            "ensemble_weights_stored_invalid",
+                            weights=state.current_weights,
+                        )
+                    else:
+                        self._current_weights = coerced
                     for name, acc_data in (state.scorer_accuracy or {}).items():
                         if name in self._accuracy:
                             self._accuracy[name].correct_predictions = acc_data.get(
@@ -191,8 +203,12 @@ class EnsembleEngine:
                         weights=self._current_weights,
                         total_predictions=state.total_predictions,
                     )
-        except Exception:  # noqa: BLE001
-            pass  # DB not available yet — use defaults
+        except Exception as exc:  # noqa: BLE001
+            # DB not available yet — use defaults. Connection establishment
+            # is bounded by the engine's connect_timeout, so this fallback
+            # is reached in seconds, not after an OS-level TCP hang. Log it:
+            # a silently-defaulting ensemble is otherwise invisible.
+            log.warning("ensemble_weights_load_failed", error=str(exc))
         self._persisted = True
 
     def _save_to_db(self) -> bool:
@@ -262,7 +278,8 @@ class EnsembleEngine:
                 # closes (``with session_scope()`` exit), discarding the save.
                 # Follows the run_calibration flush-then-commit pattern.
                 session.commit()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("ensemble_weights_save_failed", error=str(exc))
             return False  # DB persistence is best-effort
         # Only reset the dirty-flag state on a successful save, so a failed
         # write leaves the counters intact for the next flush attempt.

@@ -70,6 +70,30 @@ def resolve_database_url(settings: Settings) -> str:
     return settings.database_url
 
 
+def _connect_args_for_url(url: str, settings: Settings) -> dict[str, object]:
+    """DBAPI connect args that bound connection establishment.
+
+    SQLite: ``check_same_thread`` off (the worker and API threads share the
+    file; lock waits are bounded by the ``busy_timeout`` PRAGMA set at
+    connect time in ``make_engine``).
+
+    Postgres (psycopg): ``connect_timeout`` caps TCP + auth establishment.
+    Without it, an unreachable server (firewall drop, dead host, wrong
+    network) blocks the caller for the OS TCP retransmit budget — minutes
+    of silent hang inside what callers treat as a best-effort DB touch
+    (e.g. the ensemble weight load on the scoring path). With it, the
+    connect fails in seconds and the caller's fallback runs. A
+    ``connect_timeout`` already present in the URL query wins: the
+    operator pinned that target deliberately.
+    """
+    if url.startswith("sqlite"):
+        return {"check_same_thread": False}
+    parsed = make_url(url)
+    if parsed.get_backend_name() == "postgresql" and "connect_timeout" not in parsed.query:
+        return {"connect_timeout": int(settings.database_connect_timeout_seconds)}
+    return {}
+
+
 def make_engine(database_url: str | None = None):
     settings = get_settings()
     url = database_url or resolve_database_url(settings)
@@ -82,7 +106,7 @@ def make_engine(database_url: str | None = None):
         override = database_url_env_override()
         if override is not None and settings.database_url == override[1]:
             log.warning("url_overridden", source=override[0], effective_url=url)
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    connect_args = _connect_args_for_url(url, settings)
     engine = create_engine(url, pool_pre_ping=True, connect_args=connect_args)
     if url.startswith("sqlite"):
         # The single-command engine runs the worker and the API against the same

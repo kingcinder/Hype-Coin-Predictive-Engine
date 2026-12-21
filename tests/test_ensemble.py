@@ -203,3 +203,91 @@ def test_second_flush_updates_sentinel_row_not_duplicate(session, monkeypatch) -
     assert second is not None
     assert second.id == 1
     assert second.total_predictions == first_total + _THRESHOLD
+
+
+# ---------------------------------------------------------------------------
+# _load_from_db fallback behavior (DB unavailable / stored weights invalid)
+# ---------------------------------------------------------------------------
+
+_DEFAULTS = {"rule": 0.50, "ml": 0.30, "heuristic": 0.20}
+
+
+def _patch_session_scope(monkeypatch, scope) -> None:
+    from storage import database
+
+    monkeypatch.setattr(database, "session_scope", scope)
+
+
+def test_load_from_db_failure_falls_back_to_defaults(monkeypatch) -> None:
+    """A DB error on load keeps default weights and does not retry per call.
+
+    Connection establishment is bounded by the engine connect_timeout (see
+    test_database_connect_timeout.py), so this except-path is reached in
+    seconds when Postgres is down; the load must then degrade to defaults
+    instead of breaking scoring.
+    """
+
+    @contextmanager
+    def _raising_scope():
+        raise RuntimeError("connection refused")
+        yield  # pragma: no cover - unreachable, keeps the generator shape
+
+    _patch_session_scope(monkeypatch, _raising_scope)
+    engine = EnsembleEngine()
+    engine._load_from_db()
+    assert engine._current_weights == _DEFAULTS
+    assert engine._persisted is True
+
+
+class _FakeSession:
+    def __init__(self, state) -> None:
+        self._state = state
+
+    def scalar(self, _stmt):
+        return self._state
+
+
+def _scope_returning(state):
+    @contextmanager
+    def _scope():
+        yield _FakeSession(state)
+
+    return _scope
+
+
+def test_load_from_db_invalid_stored_weights_keep_defaults(monkeypatch) -> None:
+    """Stored weights missing a key must not reach blend() (KeyError there)."""
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(
+        current_weights={"rule": 0.5},  # ml / heuristic missing
+        scorer_accuracy={},
+        calibration_buckets={},
+        total_predictions=0,
+    )
+    _patch_session_scope(monkeypatch, _scope_returning(state))
+    engine = EnsembleEngine()
+    engine._load_from_db()
+    assert engine._current_weights == _DEFAULTS
+    # blend() must work with the fallback weights. Pin the recalibration
+    # clock so blend uses the loaded weights verbatim (recalibration would
+    # recompute them from the neutral accuracy priors).
+    engine._last_recalibrate = time.monotonic()
+    result = engine.blend(50.0, 30.0, 80.0, 20.0, "YELLOW")
+    assert result.rule_weight == _DEFAULTS["rule"]
+
+
+def test_load_from_db_valid_stored_weights_are_loaded(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    stored = {"rule": 0.6, "ml": 0.25, "heuristic": 0.15}
+    state = SimpleNamespace(
+        current_weights=dict(stored),
+        scorer_accuracy={},
+        calibration_buckets={},
+        total_predictions=7,
+    )
+    _patch_session_scope(monkeypatch, _scope_returning(state))
+    engine = EnsembleEngine()
+    engine._load_from_db()
+    assert engine._current_weights == stored

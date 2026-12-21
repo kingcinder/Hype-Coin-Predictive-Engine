@@ -85,6 +85,13 @@ class Settings(BaseSettings):
     # Budget for session_scope(): warn when a session is held open longer
     # than this (seconds). See storage/database.py session_scope.
     session_scope_budget_seconds: float = 10.0
+    # Hard bound (seconds) on establishing a new Postgres connection,
+    # applied as psycopg connect_timeout by storage.database.make_engine.
+    # Without a bound, an unreachable Postgres blocks the caller for the OS
+    # TCP retransmit budget (minutes), wedging best-effort paths such as
+    # the ensemble weight load. libpq treats values below 2 as 2, hence
+    # ge=2. SQLite connects locally and is bounded by sqlite_busy_timeout_ms.
+    database_connect_timeout_seconds: int = Field(default=5, ge=2, le=120)
     redis_url: str = "redis://localhost:6379/0"
     minio_endpoint: str = "http://localhost:9000"
     minio_access_key: str = "minioadmin"
