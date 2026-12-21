@@ -29,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.expression import ColumnElement
 
 from common.config import get_settings
 from common.time import ensure_utc, utc_now
@@ -56,7 +57,7 @@ def _candidate_rows(
     done = select(models.RiskOutcome.score_id).where(
         models.RiskOutcome.label_version == LABEL_VERSION
     )
-    conditions = [
+    conditions: list[ColumnElement[bool]] = [
         models.RiskOutcome.label_version.in_(["v1_unbounded", "v2_bounded"]),
         models.RiskOutcome.evaluated_at.is_not(None),
         models.RiskOutcome.score_id.not_in(done),

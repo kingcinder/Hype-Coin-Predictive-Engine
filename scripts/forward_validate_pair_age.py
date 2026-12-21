@@ -36,10 +36,15 @@ import argparse
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from validation.baselines import WilsonCI
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -54,12 +59,13 @@ PAIR_AGE_P10_MINUTES = 555.27
 DEFAULT_DB = "/media/cody/Data/DOCUMENTS_PROJECT_FILES/Hype-Coin-Predictive-Engine-main/serpent.db"
 
 # Repo modules are imported lazily in main() AFTER SERPENT_DB_PATH is set,
-# so the settings resolve to the requested DB. They are module globals.
-H = None
-bootstrap_ci = None
-verdict = None
-base_rate_proportion = None
-base_rate_wilson_ci = None
+# so the settings resolve to the requested DB. They are module globals,
+# declared (not initialised) here and bound in main() before any use.
+H: Any
+bootstrap_ci: Callable[..., tuple[float, float]]
+verdict: Callable[..., Any]
+base_rate_proportion: Callable[[np.ndarray], float]
+base_rate_wilson_ci: Callable[..., WilsonCI]
 
 
 def lab_row(collapsed: bool, rugged: bool) -> float:

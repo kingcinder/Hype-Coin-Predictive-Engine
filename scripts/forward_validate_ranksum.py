@@ -47,10 +47,15 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from validation.baselines import WilsonCI
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -68,14 +73,15 @@ DEFAULT_DB = "/media/cody/Data/DOCUMENTS_PROJECT_FILES/Hype-Coin-Predictive-Engi
 DEFAULT_REF_PATH = REPO / "reports" / "ranksum-reference-20261121.json"
 
 # Repo modules are imported lazily in main() AFTER SERPENT_DB_PATH is set,
-# so the settings resolve to the requested DB. They are module globals.
-H = None
-bootstrap_ci = None
-verdict = None
-base_rate_proportion = None
-base_rate_wilson_ci = None
-rankdata = None
-roc_auc_score = None
+# so the settings resolve to the requested DB. They are module globals,
+# declared (not initialised) here and bound in main() before any use.
+H: Any
+bootstrap_ci: Callable[..., tuple[float, float]]
+verdict: Callable[..., Any]
+base_rate_proportion: Callable[[np.ndarray], float]
+base_rate_wilson_ci: Callable[..., WilsonCI]
+rankdata: Callable[..., Any]
+roc_auc_score: Callable[..., float]
 
 
 def lab_row(collapsed: bool, rugged: bool) -> float:
@@ -125,7 +131,7 @@ def load_feature_matrix(db_path: str, keys: list) -> dict:
         con.close()
 
 
-def pct_rank(value: float, ref_sorted: np.ndarray) -> float:
+def pct_rank(value: float | None, ref_sorted: np.ndarray) -> float:
     """Percentile rank (0-1) of value against a stored reference distribution.
 
     Midrank definition (matches rankdata's tie-averaging): the fraction of

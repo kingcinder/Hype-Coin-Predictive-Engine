@@ -554,7 +554,10 @@ def _merge_table_materialized(
         candidate = _candidate_row(spec, row, carried, ctx)
         values = tuple(candidate[col] for col in carried)
         cursor = target.execute(insert_sql, values)
-        new_id = int(cursor.lastrowid)
+        lastrowid = cursor.lastrowid
+        if lastrowid is None:
+            raise MergeError(f"insert into {spec.name} produced no rowid")
+        new_id = int(lastrowid)
         index[key] = (new_id, candidate)
         keys_of_target[new_id] = key
         ctx.target_id_by_key[spec.name][key] = new_id
@@ -709,11 +712,11 @@ def _fetch_target_rows_for_batch(
             target.execute(f'DROP TABLE IF EXISTS "{staging}"')
 
     for key in fallback_keys:
-        row = _fetch_target_row_for_key(
+        fetched = _fetch_target_row_for_key(
             target, spec, target_col_names=target_col_names, key=key, ctx=ctx
         )
-        if row is not None:
-            found[key] = row
+        if fetched is not None:
+            found[key] = fetched
     return found
 
 
