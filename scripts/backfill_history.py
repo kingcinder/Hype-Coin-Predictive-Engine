@@ -146,7 +146,7 @@ def backfill_coingecko(
     days: int = 90,
     dry_run: bool = False,
     session: Session | None = None,
-) -> dict[str, int | bool]:
+) -> dict[str, int | bool | str]:
     """Backfill daily closes from CoinGecko for all assets with pairs.
 
     ``session`` is injectable for tests; when None (the CLI path) this call
@@ -162,7 +162,7 @@ def backfill_coingecko(
 
 def _backfill_coingecko_in_session(  # noqa: C901 - one-off migration tool; readable > clever
     session: Session, *, days: int, dry_run: bool
-) -> dict[str, int | bool]:
+) -> dict[str, int | bool | str]:
     """The CoinGecko backfill body against a caller-owned session."""
     # Centralized client construction (H26): trust_env=False with a sanitized
     # proxy map, so a hostile proxy environment can never crash the backfill
@@ -263,7 +263,7 @@ def backfill_defillama(
     days: int = 90,
     dry_run: bool = False,
     session: Session | None = None,
-) -> dict[str, int | bool]:
+) -> dict[str, int | bool | str]:
     """Backfill daily closes from DeFiLlama (chain:address refs) — good for
     EVM/Solana addresses CoinGecko may not index.
 
@@ -280,7 +280,7 @@ def backfill_defillama(
 
 def _backfill_defillama_in_session(  # noqa: C901 - one-off migration tool; readable > clever
     session: Session, *, days: int, dry_run: bool
-) -> dict[str, int | bool]:
+) -> dict[str, int | bool | str]:
     """The DeFiLlama backfill body against a caller-owned session."""
     # Centralized client construction (H26): see the CoinGecko path above.
     client = build_httpx_client(
@@ -365,12 +365,12 @@ def main(argv: list[str] | None = None) -> int:
             else utc_now()
         )
         with session_scope() as session:
-            result = replay_historical_labels(
+            replay_result = replay_historical_labels(
                 session, decision_ts=replay_as_of, dry_run=args.dry_run
             )
             if not args.dry_run:
                 session.commit()
-        print({"provider": "local-history", **result})
+        print({"provider": "local-history", **replay_result})
         return 0
 
     # The CLI path deliberately passes NO session: the worker opens and owns
