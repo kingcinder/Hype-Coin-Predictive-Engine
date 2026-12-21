@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -244,27 +246,79 @@ def test_seed_fixtures_is_idempotent(session) -> None:
 # ── M23 ──────────────────────────────────────────────────────────────────────
 
 
+def _extract_shell_function(script: Path, name: str) -> str:
+    """Return the text of ``name() { ... }`` from a shell script.
+
+    Pure-Python replacement for the ``sed -n '/^name() {/,/^}/p'`` the test
+    used before: sed is not a Windows executable, so the test died with
+    FileNotFoundError there instead of exercising the shipped function.
+    Line endings are normalized to LF first — a CRLF checkout would make
+    bash choke on the ``\\r`` at each line end.
+    """
+    lines = script.read_bytes().replace(b"\r\n", b"\n").decode("utf-8").splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith(f"{name}() {{")), None)
+    assert start is not None, f"function {name} not found in {script}"
+    end = next((i for i in range(start + 1, len(lines)) if lines[i] == "}"), None)
+    assert end is not None, f"function {name} is not closed in {script}"
+    return "\n".join(lines[start : end + 1])
+
+
+def _is_wsl_bash(bash: str) -> bool:
+    """True when *bash* is the WSL launcher, not a native POSIX shell.
+
+    WSL bash runs in a Linux namespace: it needs /mnt/<drive>/... paths,
+    and its bash.exe launcher drops positional arguments after -c.
+    """
+    if os.name != "nt":
+        return False
+    lowered = bash.replace("/", "\\").lower()
+    return "\\system32\\bash.exe" in lowered or "\\windowsapps\\bash.exe" in lowered
+
+
+def _bash_path(bash: str, path: Path) -> str:
+    """Render *path* the way *bash* sees it.
+
+    A raw Windows path loses its backslashes to bash escaping
+    (``C:\\Users\\...`` arrives as ``C:Users...``), so WSL gets the
+    /mnt/<drive>/... form and Git Bash gets forward slashes.
+    """
+    if os.name != "nt":
+        return str(path)
+    if _is_wsl_bash(bash) and len(path.drive) == 2 and path.drive[1] == ":":
+        rest = path.as_posix()[len(path.drive) :].lstrip("/")
+        return f"/mnt/{path.drive[0].lower()}/{rest}"
+    return path.as_posix()
+
+
 def _run_clean_db_function(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run the real ``cmd_clean_db`` function from scripts/dev.sh in a throwaway
     cwd. (dev.sh ``cd``s to the repo root on startup, so invoking the whole
     script with --force would target the repo's own serpent.db — extracting
     the function keeps the test hermetic while still testing the shipped code.)
     """
-    script = REPO_ROOT / "scripts" / "dev.sh"
-    func_text = subprocess.run(
-        ["sed", "-n", "/^cmd_clean_db() {/,/^}/p", str(script)],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    ).stdout
-    assert func_text.startswith("cmd_clean_db() {"), "function not found in dev.sh"
-    quoted = " ".join(f"'{a}'" for a in args)
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is required to exercise dev.sh functions")
+    func_text = _extract_shell_function(REPO_ROOT / "scripts" / "dev.sh", "cmd_clean_db")
+    quoted = " ".join(shlex.quote(a) for a in args)
+    # Run from a script file, not bash -c: the WSL bash.exe launcher
+    # pre-expands $#/$@/$vars in -c strings (verified on this PC: a
+    # function called with --force inside -c sees zero arguments), and it
+    # drops positional arguments after -c. A file is subject to neither.
+    # The cd target is embedded (quoted, translated for WSL) for the
+    # same reason.
+    script_file = tmp_path / "_cmd_clean_db.sh"
+    cd_target = shlex.quote(_bash_path(bash, tmp_path))
+    script_file.write_bytes(f"{func_text}\ncd {cd_target} && cmd_clean_db {quoted}\n".encode())
     return subprocess.run(
-        ["bash", "-c", f'{func_text}\ncd "$1" && cmd_clean_db {quoted}', "_", str(tmp_path)],
+        [bash, _bash_path(bash, script_file)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        # dev.sh echoes emoji; decode as UTF-8 explicitly or a Windows
+        # locale codec (cp1252) dies in the reader thread.
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
 
