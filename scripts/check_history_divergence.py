@@ -187,7 +187,7 @@ def evaluate_hook_env(allow_rewrite: bool) -> tuple[int, list[str]] | None:
         return None
     remote_branch = os.environ.get("PRE_COMMIT_REMOTE_BRANCH", "").removeprefix("refs/heads/")
     if remote_branch and remote_branch != PROTECTED_BRANCH:
-        return [
+        return (
             0,
             [
                 "history-divergence guard OK — pushed ref is "
@@ -195,7 +195,7 @@ def evaluate_hook_env(allow_rewrite: bool) -> tuple[int, list[str]] | None:
                 "(note: pre-commit exposes only the first pushed ref; a multi-ref",
                 f" push including {PROTECTED_BRANCH} is backstopped by the CI history-guard job)",
             ],
-        ]
+        )
     code, lines = grade_pair(from_ref, to_ref, allow_rewrite=allow_rewrite)
     return code, lines
 

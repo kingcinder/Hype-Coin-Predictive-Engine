@@ -203,7 +203,11 @@ class TestEvaluateHookEnv:
         monkeypatch.setenv("PRE_COMMIT_FROM_REF", "abc123")
         monkeypatch.setenv("PRE_COMMIT_TO_REF", "def456")
         monkeypatch.setenv("PRE_COMMIT_REMOTE_BRANCH", "refs/heads/feature")
-        code, out = evaluate_hook_env(allow_rewrite=False)
+        result = evaluate_hook_env(allow_rewrite=False)
+        # The hook contract is tuple[int, list[str]] | None — a bare list
+        # would unpack the same but break the declared return type.
+        assert isinstance(result, tuple)
+        code, out = result
         assert code == 0
         assert any("not 'main'" in line for line in out)
         assert any("backstopped by the CI history-guard job" in line for line in out)
