@@ -60,12 +60,12 @@ def test_serpent_db_path_bare_path_normalizes_to_abs_sqlite_url(monkeypatch, tmp
 
     settings = Settings(_env_file=None)
 
-    assert settings.database_url == f"sqlite:///{target}"
+    assert settings.database_url == f"sqlite:///{target.as_posix()}"
     assert settings.database_url_env == "SERPENT_DB_PATH"
 
 
 def test_serpent_db_path_full_url_passes_through(monkeypatch, tmp_path) -> None:
-    url = f"sqlite:///{tmp_path / 'throwaway.db'}"
+    url = f"sqlite:///{(tmp_path / 'throwaway.db').as_posix()}"
     monkeypatch.setenv("SERPENT_DB_PATH", url)
 
     settings = Settings(_env_file=None)
@@ -78,7 +78,7 @@ def test_serpent_db_path_normalizes_tilde_and_relative_paths(monkeypatch) -> Non
 
     settings = Settings(_env_file=None)
 
-    assert settings.database_url == f"sqlite:///{Path.home() / 'serpent-test.db'}"
+    assert settings.database_url == f"sqlite:///{(Path.home() / 'serpent-test.db').as_posix()}"
 
 
 def test_database_url_env_applies_when_not_explicitly_set(monkeypatch) -> None:
@@ -105,7 +105,7 @@ def test_serpent_db_path_beats_database_url_env(monkeypatch, tmp_path) -> None:
 
     settings = Settings(_env_file=None)
 
-    assert settings.database_url == f"sqlite:///{target}"
+    assert settings.database_url == f"sqlite:///{target.as_posix()}"
     assert settings.database_url_env == "SERPENT_DB_PATH"
 
 
@@ -117,7 +117,7 @@ def test_serpent_db_path_beats_explicit_init_kwarg(monkeypatch, tmp_path) -> Non
 
     settings = Settings(_env_file=None, database_url=CONFIGURED_URL)
 
-    assert settings.database_url == f"sqlite:///{target}"
+    assert settings.database_url == f"sqlite:///{target.as_posix()}"
 
 
 def test_no_override_keeps_configured_url(monkeypatch) -> None:
@@ -138,7 +138,7 @@ def test_local_single_profile_yields_to_serpent_override(monkeypatch, tmp_path) 
 
     settings = Settings(_env_file=None, env="local-single")
 
-    assert settings.database_url == f"sqlite:///{target}"
+    assert settings.database_url == f"sqlite:///{target.as_posix()}"
 
 
 def test_get_settings_reflects_override_after_cache_clear(monkeypatch, tmp_path) -> None:
@@ -150,7 +150,7 @@ def test_get_settings_reflects_override_after_cache_clear(monkeypatch, tmp_path)
     get_settings.cache_clear()
     try:
         settings = get_settings()
-        assert settings.database_url == f"sqlite:///{target}"
+        assert settings.database_url == f"sqlite:///{target.as_posix()}"
         assert settings.database_url_env == "SERPENT_DB_PATH"
     finally:
         get_settings.cache_clear()
@@ -197,7 +197,7 @@ def test_diagnose_retention_db_default_reflects_override(tmp_path) -> None:
     # reports the query failure and exits 1 — irrelevant here: the banner is
     # printed before any query and must advertise the override URL.
     assert result.returncode in (0, 1)
-    assert f"Database         : sqlite:///{target}" in result.stdout
+    assert f"Database         : sqlite:///{target.as_posix()}" in result.stdout
     assert CONFIGURED_URL not in result.stdout
 
 
@@ -216,7 +216,7 @@ def test_bootstrap_local_writes_config_for_override_db(tmp_path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert f"Database : sqlite:///{target}" in result.stdout
+    assert f"Database : sqlite:///{target.as_posix()}" in result.stdout
     # The override DB really took the writes — schema exists and reference data
     # landed, proving the whole flow bound to the throwaway path, not serpent.db.
     assert target.exists()
@@ -270,7 +270,7 @@ def test_make_engine_logs_url_overridden_for_serpent(monkeypatch, capsys, tmp_pa
     events = _warning_events(out)
     assert len(events) == 1
     assert "SERPENT_DB_PATH" in events[0]
-    assert f"sqlite:///{target}" in events[0]
+    assert f"sqlite:///{target.as_posix()}" in events[0]
 
 
 def test_make_engine_logs_url_overridden_for_database_url(monkeypatch, capsys) -> None:
@@ -302,7 +302,7 @@ def test_make_engine_explicit_url_is_exempt(monkeypatch, capsys, tmp_path) -> No
     """A caller passing an explicit ``database_url=`` pins the target
     deliberately — even with an override set, that engine must not warn (the
     override was not honored for it)."""
-    explicit = f"sqlite:///{tmp_path / 'explicit.db'}"
+    explicit = f"sqlite:///{(tmp_path / 'explicit.db').as_posix()}"
     monkeypatch.setenv("SERPENT_DB_PATH", str(tmp_path / "override.db"))
 
     engine = make_engine(database_url=explicit)
