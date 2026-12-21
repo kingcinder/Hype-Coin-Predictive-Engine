@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -66,18 +67,51 @@ def archive_merge_lock(root: Path | str, timeout: float | None = None) -> Iterat
     """Exclusive inter-process lock for archive-root mutations.
 
     ``timeout=None`` blocks until acquired; otherwise raises ``TimeoutError``
-    after ``timeout`` seconds. Implemented with ``fcntl.flock`` (Linux/macOS
-    deployment targets).
+    after ``timeout`` seconds. Implemented with ``fcntl.flock`` on POSIX
+    (Linux/macOS deployment targets) and ``msvcrt.locking`` on Windows, so
+    Windows dev/test runs get the same mutual exclusion.
     """
-    import fcntl
-
     path = Path(root).resolve() / ARCHIVE_MERGE_LOCK_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = None if timeout is None else time.monotonic() + timeout
     with open(path, "a+b") as fh:
+        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
+            import msvcrt
+
+            # msvcrt locks a byte range starting at the current position.
+            # Give the file a byte to lock, then always lock byte 0 so every
+            # contender (including scripts/backup.py's duplicate of this
+            # lock) excludes the others.
+            if os.fstat(fh.fileno()).st_size == 0:
+                fh.write(b"\0")
+                fh.flush()
+
+            def _try_lock() -> None:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                except OSError as exc:
+                    if exc.errno != errno.EACCES:
+                        raise
+                    raise BlockingIOError(str(exc)) from exc
+
+            def _unlock() -> None:
+                fh.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+        else:
+            import fcntl
+
+            def _try_lock() -> None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def _unlock() -> None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
         while True:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _try_lock()
                 break
             except BlockingIOError:
                 if deadline is not None and time.monotonic() >= deadline:
@@ -85,11 +119,10 @@ def archive_merge_lock(root: Path | str, timeout: float | None = None) -> Iterat
                         f"timed out after {timeout}s waiting for archive merge lock {path}"
                     ) from None
                 time.sleep(0.25)
-                time.sleep(0.25)
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            _unlock()
 
 
 class ArchiveStore(Protocol):
@@ -108,6 +141,22 @@ class ArchiveStore(Protocol):
     def merge_lock(self) -> contextlib.AbstractContextManager[None]: ...
     def stat_object(self, key: str) -> ObjectStat | None: ...
     def put_object_if_match(self, key: str, data: bytes, etag: str) -> int: ...
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """fsync a directory so a just-linked name is durable (POSIX).
+
+    Windows cannot open a directory with ``os.open`` (PermissionError) and
+    has no stdlib directory-fsync equivalent, so this is a no-op there;
+    the file contents themselves are already fsynced before linking.
+    """
+    if os.name == "nt":
+        return
+    dir_fd = os.open(dir_path, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 class LocalArchiveStore:
@@ -157,11 +206,7 @@ class LocalArchiveStore:
                 os.link(tmp, path)
             except FileExistsError:
                 raise PartitionConflictError(f"partition {key} created concurrently") from None
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _fsync_dir(path.parent)
         finally:
             tmp.unlink(missing_ok=True)
         return len(data)

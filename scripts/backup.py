@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import os
 import shutil
 import sqlite3
@@ -49,15 +50,46 @@ def _archive_merge_lock(timeout: float):
 
     Raises ``TimeoutError`` when the lock cannot be acquired in time.
     """
-    import fcntl
-
     path = ARCHIVE_DIR.resolve() / _ARCHIVE_MERGE_LOCK_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     with open(path, "a+b") as fh:
+        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
+            import msvcrt
+
+            # Must mirror ops/archive.py: lock byte 0 (after ensuring the
+            # file has a byte to lock) so this sidecar actually excludes
+            # the compactor on Windows too.
+            if os.fstat(fh.fileno()).st_size == 0:
+                fh.write(b"\0")
+                fh.flush()
+
+            def _try_lock() -> None:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                except OSError as exc:
+                    if exc.errno != errno.EACCES:
+                        raise
+                    raise BlockingIOError(str(exc)) from exc
+
+            def _unlock() -> None:
+                fh.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+        else:
+            import fcntl
+
+            def _try_lock() -> None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def _unlock() -> None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
         while True:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _try_lock()
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -68,7 +100,7 @@ def _archive_merge_lock(timeout: float):
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            _unlock()
 
 
 def _snapshot_db(dest: Path) -> int:

@@ -156,6 +156,12 @@ def acquire_sqlite_writer_lock(settings: Settings | None = None) -> int | None:
         if os.name == "nt":  # pragma: no cover - exercised on Windows hosts.
             import msvcrt
 
+            # msvcrt locks from the current position: the b"lock" write
+            # above leaves the first writer at offset 4 while a second
+            # writer starts at offset 0, so without this seek the two lock
+            # different bytes and the guard never fires. Always lock byte 0
+            # (scripts/diagnose_retention.py probes the same byte).
+            os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
