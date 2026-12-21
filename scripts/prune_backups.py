@@ -18,6 +18,11 @@ is the database's basename without ``.db`` — so unrelated files in the directo
 Stdlib-only on purpose: it runs before the venv exists, with the system
 ``python3`` the launcher already uses for the backup itself.
 
+A stale snapshot that cannot be deleted (locked on Windows, an antivirus
+scan) never aborts the prune: the rest are still deleted, the stuck ones are
+reported on stderr, and the exit code is 1 — which the launcher already
+turns into a warning rather than a refused launch.
+
 Usage:
     python scripts/prune_backups.py --dir ~/serpent-backups
     python scripts/prune_backups.py --dir ~/serpent-backups --keep 3
@@ -31,6 +36,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 #: Snapshots kept per database when neither ``--keep`` nor the environment says.
 DEFAULT_KEEP = 10
@@ -64,17 +70,41 @@ def list_snapshots(directory: Path, database: str) -> list[Path]:
     )
 
 
-def prune(directory: Path, *, database: str, keep: int) -> tuple[list[Path], list[Path]]:
-    """Keep the newest ``keep`` snapshots of ``database``; return (kept, removed)."""
+class PruneOutcome(NamedTuple):
+    """Result of a prune: snapshots kept, deleted, and not deletable."""
+
+    kept: list[Path]
+    removed: list[Path]
+    #: ``(path, error)`` for stale snapshots whose deletion failed.
+    failed: list[tuple[Path, OSError]]
+
+
+def prune(directory: Path, *, database: str, keep: int) -> PruneOutcome:
+    """Keep the newest ``keep`` snapshots of ``database``; delete the rest.
+
+    A stale snapshot that cannot be deleted (locked by another process on
+    Windows, an antivirus scan, a permission change) does not stop the
+    prune: it is collected in ``failed`` and the remaining snapshots are
+    still deleted, so one stuck file cannot let the directory grow forever.
+    A snapshot that vanishes between the scan and its deletion already
+    satisfies the retention bound and counts as removed.
+    """
     if keep < 1:
         raise ValueError(f"keep must be at least 1 (got {keep})")
     snapshots = list_snapshots(directory, database)
     kept = snapshots[:keep]
     removed: list[Path] = []
+    failed: list[tuple[Path, OSError]] = []
     for stale in snapshots[keep:]:
-        stale.unlink()
-        removed.append(stale)
-    return kept, removed
+        try:
+            stale.unlink()
+        except FileNotFoundError:
+            removed.append(stale)
+        except OSError as exc:
+            failed.append((stale, exc))
+        else:
+            removed.append(stale)
+    return PruneOutcome(kept, removed, failed)
 
 
 def _keep_from_args(value: int | None) -> int:
@@ -122,18 +152,28 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--keep must be at least 1 (got {keep})")
 
     directory = Path(args.dir).expanduser()
-    kept, removed = prune(directory, database=args.database, keep=keep)
-    if not kept and not removed:
+    try:
+        kept, removed, failed = prune(directory, database=args.database, keep=keep)
+    except OSError as exc:
+        # The directory exists but cannot be scanned (permissions, a path
+        # that stopped being a directory mid-run): report it the way the
+        # launcher expects — a clean nonzero exit it turns into a warning —
+        # instead of a traceback.
+        print(f"error: could not prune backups in {directory}: {exc}", file=sys.stderr)
+        return 1
+    if not kept and not removed and not failed:
         print(f"no {args.database} snapshots to prune in {directory}")
         return 0
     print(
-        f"backups: kept {len(kept)} newest of {len(kept) + len(removed)} "
+        f"backups: kept {len(kept)} newest of {len(kept) + len(removed) + len(failed)} "
         f"{args.database} snapshot(s) in {directory} (keep={keep}), "
         f"removed {len(removed)}"
     )
     for stale in removed:
         print(f"  removed {stale.name}")
-    return 0
+    for stale, error in failed:
+        print(f"  could not remove {stale.name}: {error}", file=sys.stderr)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
