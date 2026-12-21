@@ -131,22 +131,31 @@ def _collect_roots(files: list[Path], repo: Path) -> dict[str, list[tuple[Path, 
             continue  # the collection guard reports parse failures
         for node in ast.walk(tree):
             modules: list[str] = []
+            # Only Import/ImportFrom/Call nodes carry a lineno (and produce
+            # modules); capture it inside the narrowed branches so the
+            # generic ast.AST walk variable is never dereferenced for it.
+            lineno: int | None = None
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
+                lineno = node.lineno
             elif isinstance(node, ast.ImportFrom):
                 if node.level and node.level > 0:
                     continue  # relative — resolves within its own package
                 if node.module:
                     modules = [node.module]
+                    lineno = node.lineno
             elif isinstance(node, ast.Call):
                 dynamic = _dynamic_import_module(node)
                 if dynamic is not None:
                     modules = [str(dynamic[1].value)]
+                    lineno = node.lineno
+            if lineno is None:
+                continue
             for module in modules:
                 root = module.split(".")[0]
                 if root in _STDLIB_TOP_LEVEL or (repo / root).exists():
                     continue
-                roots.setdefault(root, []).append((path, node.lineno))
+                roots.setdefault(root, []).append((path, lineno))
     return roots
 
 

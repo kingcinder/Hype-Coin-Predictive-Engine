@@ -133,8 +133,12 @@ lint:
 	python3 scripts/check_declared_deps.py
 	python3 scripts/check_lock_sync.py
 
+# scripts/ is a namespace package (no __init__.py) whose modules are also
+# importable top-level, so plain `mypy scripts` dies on a duplicate-module
+# error; --explicit-package-bases pins the scripts.* naming instead.
 typecheck:
 	mypy $(MYPY_PACKAGES)
+	mypy --explicit-package-bases scripts
 
 gate:
 	@set -e; \
