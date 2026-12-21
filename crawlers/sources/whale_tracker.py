@@ -53,9 +53,18 @@ ETH_WATCH_TARGETS: tuple[tuple[str, str | None], ...] = tuple(
 
 SOL_WHALE_ACCOUNTS = [
     "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",  # Binance
-    "5VCwKtCXgCJ6kit5FybXkhvErEB2g2f6J5LMkmbmSVr6",  # FTX (historical)
-    "FWznbcNXWQuHTawe9RxvQ2LdCENssh12dsznf4RiGPkr",  # OKX
+    # Replaced 2026-12-01: the previous roster entries (FTX 5VCwKtCX... and
+    # OKX FWznbcNX...) return zero signatures — dead accounts that could
+    # never yield. The two below were verified active (recent signatures)
+    # against the live RPC before being added.
+    "H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS",  # Coinbase hot wallet
+    "2ojv9BAiHUrvsm9gxDe7fJSzbNZSJcxZvf8dqmWGHG8S",  # Binance (second wallet)
 ]
+
+# Wrapped SOL mint: exchange wallets move SOL value as wSOL token balances,
+# so a wallet's SOL-equivalent flow is its system-balance change plus the
+# change across its wSOL token accounts.
+_WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 
 class WhaleTrackerCrawler(BaseCrawler):
@@ -129,8 +138,11 @@ class WhaleTrackerCrawler(BaseCrawler):
         """
         items: list[dict[str, Any]] = []
         # Helius when the key is set (fast, authenticated); the public RPC is
-        # slow (~19s for a 5-signature probe) and rate-limited. Widen the
-        # window too: 25 signatures in, 10 tx details each (was 10/5).
+        # slow (~19s for a 5-signature probe) and rate-limited. Whale-sized
+        # moves are episodic (~1% of an exchange wallet's transactions), so
+        # the scan window has to be wide for the threshold to ever hit:
+        # 100 signatures in, every one's details fetched (was 25 in / 10
+        # scanned, which made a >=1000 SOL move a near-impossibility).
         helius_key = secret_value(get_settings().helius_api_key)
         sol_rpc_url = (
             f"https://mainnet.helius-rpc.com/?api-key={helius_key}"
@@ -145,11 +157,11 @@ class WhaleTrackerCrawler(BaseCrawler):
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "getSignaturesForAddress",
-                        "params": [account, {"limit": 25}],
+                        "params": [account, {"limit": 100}],
                     },
                 ).json()
                 signatures = sig_data.get("result") or []
-                for sig_info in signatures[:10]:
+                for sig_info in signatures:
                     sig = sig_info.get("signature")
                     if not sig:
                         continue
@@ -160,7 +172,17 @@ class WhaleTrackerCrawler(BaseCrawler):
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "getTransaction",
-                            "params": [sig, {"encoding": "jsonParsed"}],
+                            # maxSupportedTransactionVersion is REQUIRED:
+                            # without it the RPC rejects every versioned
+                            # (v0) transaction with error -32015 and the
+                            # fetch silently yields nothing.
+                            "params": [
+                                sig,
+                                {
+                                    "encoding": "jsonParsed",
+                                    "maxSupportedTransactionVersion": 0,
+                                },
+                            ],
                         },
                     ).json()
                     tx = tx_data.get("result")
@@ -192,14 +214,22 @@ class WhaleTrackerCrawler(BaseCrawler):
                                 },
                             }
                         )
-                    time.sleep(0.1)  # Rate limit
+                    time.sleep(0.05)  # Rate limit
             except Exception as exc:  # noqa: BLE001
                 log.debug("whale_sol_error", account=account, error=redact_url(str(exc)))
         return items
 
 
 def _extract_sol_transfer(tx: dict[str, Any], watch_account: str) -> float | None:
-    """Extract net SOL balance change for the watched account from a parsed transaction."""
+    """Extract net SOL-equivalent change for the watched account from a parsed tx.
+
+    SOL value moves two ways for exchange wallets: as native balance change
+    on the wallet's system account, and as wrapped-SOL (wSOL) token balance
+    changes across token accounts the wallet owns. The old system-balance-
+    only read measured ~0 for wallets that transact through token accounts,
+    so the >= threshold could never fire; both legs are summed here. Returns
+    None only when the account does not appear in the transaction at all.
+    """
     try:
         meta = tx.get("meta", {})
         account_keys = tx.get("transaction", {}).get("message", {}).get("accountKeys", [])
@@ -210,13 +240,32 @@ def _extract_sol_transfer(tx: dict[str, Any], watch_account: str) -> float | Non
             if pubkey == watch_account:
                 account_idx = i
                 break
-        if account_idx is None:
-            return None
-        pre_balances = meta.get("preBalances", [])
-        post_balances = meta.get("postBalances", [])
-        if account_idx < len(pre_balances) and account_idx < len(post_balances):
-            change_lamports = post_balances[account_idx] - pre_balances[account_idx]
-            return change_lamports / 1e9  # lamports to SOL
+        change_sol = 0.0
+        seen = account_idx is not None
+        if account_idx is not None:
+            pre_balances = meta.get("preBalances", [])
+            post_balances = meta.get("postBalances", [])
+            if account_idx < len(pre_balances) and account_idx < len(post_balances):
+                change_lamports = post_balances[account_idx] - pre_balances[account_idx]
+                change_sol += change_lamports / 1e9  # lamports to SOL
+
+        def _wsol_owned(balances: Any) -> float:
+            total = 0.0
+            for entry in balances or []:
+                if entry.get("owner") != watch_account or entry.get("mint") != _WSOL_MINT:
+                    continue
+                amount = (entry.get("uiTokenAmount") or {}).get("uiAmount")
+                if amount is not None:
+                    total += float(amount)
+            return total
+
+        wsol_delta = _wsol_owned(meta.get("postTokenBalances")) - _wsol_owned(
+            meta.get("preTokenBalances")
+        )
+        if wsol_delta:
+            seen = True
+            change_sol += wsol_delta
+        return change_sol if seen else None
     except Exception:  # noqa: BLE001
         pass
     return None

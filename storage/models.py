@@ -171,6 +171,29 @@ class RetentionRun(Base):
     duration_sec: Mapped[float | None] = mapped_column(Float)
 
 
+class FeatureRetentionRun(Base):
+    """One features-table retention pass: rows before/after and keys kept.
+
+    The features-table pruner (``ops.features_retention``) runs on a
+    configurable cadence and records each pass here so Feed Health can
+    report how fast the features table is shrinking/growing and the
+    ``--check-due`` gate can tell whether a pass is due. A dry-run pass
+    records the would-be pruned count with ``dry_run=True`` and deletes
+    nothing."""
+
+    __tablename__ = "feature_retention_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rows_before: Mapped[int] = mapped_column(Integer, nullable=False)
+    rows_after: Mapped[int] = mapped_column(Integer, nullable=False)
+    rows_pruned: Mapped[int] = mapped_column(Integer, nullable=False)
+    keys_kept: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_sec: Mapped[float | None] = mapped_column(Float)
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
 class ScoreDriftRun(Base):
     """One persisted-drift probe measurement — the trend-series point.
 
@@ -709,6 +732,24 @@ class Forecast(Base):
     p_collapse_24h: Mapped[float] = mapped_column(Float, nullable=False)
     expected_hours_to_peak: Mapped[float | None] = mapped_column(Float)
     expected_hours_to_collapse: Mapped[float | None] = mapped_column(Float)
+    # Event-denominated fields (migrations 0044 + 0045; event-based
+    # redesign). Populated ONLY on rows whose model_version is an event
+    # model (Settings.forecast_event_model_version, "gbm-hist-v2-event");
+    # NULL on every legacy gbm-hist-v1 row, whose probabilities stay
+    # 24h-denominated in p_ignition_24h / p_collapse_24h. On event rows
+    # the probabilities are denominated over the censoring cap recorded
+    # in event_cap_hours (hours), expected_hours_to_peak /
+    # expected_hours_to_collapse carry uncapped event times (range up
+    # to the cap, not 24), and details carries
+    # "horizon_semantics": "event_cap" plus "event_cap_hours". Readers
+    # must key denomination off model_version — never read an event
+    # row's legacy columns as 24h probabilities (the event writer
+    # mirrors the event probabilities there only to satisfy their NOT
+    # NULL constraint).
+    p_event: Mapped[float | None] = mapped_column(Float)
+    p_collapse_event: Mapped[float | None] = mapped_column(Float)
+    expected_peak_gain_pct: Mapped[float | None] = mapped_column(Float)
+    event_cap_hours: Mapped[float | None] = mapped_column(Float)
     calibration_bucket: Mapped[str | None] = mapped_column(String(32))
     calibrated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)

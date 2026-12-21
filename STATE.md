@@ -11,6 +11,1212 @@ or `STATE.md` existed before 2026-09-09.
   `[report]` = sourced from `docs/validation-field-report.md` (file read; numbers quoted match);
   `[briefing]` = not yet independently checked.
 
+## EVENT-BASED FORECASTING LAYER — CRITERIA CORRECTION + V2 FORECASTER — 2026-12-02
+
+- **Criteria correction (Dither, 2026-12-02 ~06:06 PST):** the prediction
+  target is NOT a 24-hour event and never was the criterion. The event's
+  timescale is variable — **45 minutes to 4–5 weeks**.
+  `forecast_forward_hours = 24` is a config artifact, not the mission; the
+  earlier "peaks land at 19–24h" evidence was window-shaped (events are
+  only ever measured inside the window in use, so the statistic described
+  the window, not the phenomenon). Chosen design: event-based,
+  time-to-peak, no fixed window. Full design:
+  `docs/event-based-forecasting-2026-12-02.md`.
+- **Event labels landed (worktree, uncommitted at writing):**
+  `generate_event_labels` in `forecast/labels.py`, called additively from
+  `ForecastEngine.run` (failure-isolated, same pattern as the seed/dense
+  passes). An event is a qualifying rise to `p0 × (1 + forecast_ignition_threshold)`
+  (0.20, reused) at any time after the decision point; the peak is
+  confirmed by the existing harvest collapse rule (0.50 drawdown, 0.20
+  recovery band, 4h window, reused). New `label_type`s: `event_occurred`,
+  `event_hours_to_peak`, `event_peak_gain_pct`, `event_hours_to_trough`,
+  `event_post_peak_drawdown_pct`, `event_forward_max_drawdown_pct`,
+  `event_complete`, `event_censored`. **Censoring is explicit:** a point
+  unresolved at the cap (`forecast_event_cap_hours = 1008`, 6 weeks, new)
+  or at data end writes `event_censored = "1"` only — never a false
+  no-event zero — and replaces itself with the completed set on
+  resolution. The cap is a censoring boundary, not a window.
+- **Forecaster landed (worktree):** `EventForecastEngine` in new
+  `forecast/event_engine.py`, model version
+  `forecast_event_model_version = "gbm-hist-v2-event"` (new constant in
+  `common/config.py`, with `forecast_event_min_samples = 30`). Trains
+  only on `event_complete = "1"` points (censored points excluded by a
+  positive rule), chronological 70/30 split with per-sample purge by
+  each sample's own resolution time. Outputs: `p_event`
+  (HistGradientBoosting classifier, isotonic-calibrated on cross-fitted
+  OOF probabilities, v1 pattern), `expected_hours_to_peak` (regressor
+  on `log1p(hours_to_peak)`, completed events only), and
+  `expected_peak_gain_pct` (regressor, completed events only), plus
+  `p_collapse_cap` over the full cap. Rows write to `storage.Forecast`
+  under the v2 version; migration **0044** adds nullable `p_event` /
+  `expected_peak_gain_pct` columns (this number is now used here — the
+  Task 12b wallet-PnL migration planned as 0044 above never landed).
+  Below 30 completed samples the engine records `insufficient_data`
+  and writes no forecasts; a single-class sub-model is `None` and its
+  outputs are `None`, never fabricated.
+- **Event `research_priority` landed:** `research_priority_event` in
+  `scoring/formulas.py`, same 0.45 / 0.30 / 0.25 weights as the v1 rule
+  formula: `p_event` term, real predicted peak-gain term (the
+  insertion point v1 left as a placeholder), and a **log-scale lead
+  term** over [0.75h, 1008h] — a 45-minute ignition scores 100, a
+  6-week build scores 0 on lead alone but still ranks on the other
+  two terms. Stored in each v2 forecast's `details`; the v1 formula
+  is unchanged for v1 callers.
+- **Event validation landed (worktree, report-only):**
+  `validation/harness.py` gains `EventRow`, `load_event_rows`,
+  `load_event_label_census`, and `evaluate_event_outcomes`, emitting
+  `output = "event_forecast"` cells: `precision_at_10` on `p_event`,
+  `time_to_peak_mae_hours`, `peak_gain_mae`, `peak_timing_hit_rate`
+  (|ln(pred/actual)| ≤ ln(1.5)), and descriptive
+  `post_peak_drawdown_mean`. Censored points are excluded from every
+  denominator and counted in a report note; empty populations emit
+  `insufficient_data` cells, never numeric values. No `status.py`
+  gate changes in this build.
+- **Exit side unchanged:** predicted peak timing on v2 rows is the
+  exit-signal input that conceptually replaces the 24h pacing
+  assumptions, but `exit_pacing_enabled` stays **False** — it remains
+  falsification-gated on the unmeasured depth-lead study (Task 15),
+  and this build changes no exit-policy code.
+- **Version separation:** the v1 24h machinery — labels, forecaster
+  (`gbm-hist-v1`), cycle, metrics history — is untouched and still
+  running. The event layer is additive only; v1 and v2 forecast rows
+  coexist under the existing unique key, which already includes
+  `model_version`.
+- **Honest data limit:** the VPS has collected snapshots only since
+  **2026-11-30**, so at launch only fast events (hours to a few days)
+  can possibly have completed labels; week-scale events are all still
+  censored, correctly. The launch training set is therefore biased
+  toward fast events, the censored share is reported in the metrics,
+  and no week-scale claim is made until week-scale events have had
+  time to happen. Nothing is backfilled with assumptions.
+- **Status at writing: built, NOT deployed, NO live results.**
+  The code above sits uncommitted in the `hype-coin-event` worktree
+  (modified: `common/config.py`, `forecast/engine.py`,
+  `forecast/labels.py`, `scoring/formulas.py`, `storage/models.py`,
+  `validation/harness.py`; new: `forecast/event_engine.py`, migration
+  0044, `tests/test_event_engine.py`, `tests/test_event_labels.py`,
+  `tests/test_event_priority.py`, `tests/test_event_validation.py`).
+  Deployment to the VPS, migration 0044 on the live DB, and any live
+  v2 forecast / validation numbers are **pending** and must be
+  recorded here when they exist — this entry claims none.
+  `[verified 2026-12-02 against the worktree; live state not checked]`
+
+## EVENT BUILD — INTEGRATION LOG (successor owner, 2026-12-02)
+
+- **S19 consumers MERGED** (`event/s19-consumers` @ c71a6f9, clean merge):
+  denomination-aware read contract (`common/forecast_denomination.py`);
+  all consumers read v2 rows as event-denominated and v1 rows
+  byte-identically to before. Post-merge suites green on the merged
+  tree.
+- **S13 ADJUDICATED — NOT MERGED as-is.** Its `score_lead_time`
+  arithmetic is exact (identical to the foundation's event-form lead
+  map; composites 80.1888 / 27.6888 verified), but the branch applies
+  the log-scale term inside the PRIMARY `compute_scores` path for all
+  rows — that is the global reframe, amendment (2), pending Dither's
+  ruling. Under the design §3 delegation rule the v1 expression stays
+  unchanged for rows without event keys. The foundation's
+  `research_priority_event` already provides the same map under
+  delegation, so nothing is lost by holding the branch.
+- **S13 wiring contract CLOSED (integration commit).** The delegation
+  fires only when the feature dict carries `p_event` +
+  `expected_peak_gain_pct`; nothing published those keys, so the gain
+  term would have fallen back to the placeholder forever. The factory
+  now publishes `p_event` / `expected_peak_gain_pct` /
+  `expected_hours_to_peak` from the latest usable forecast row when —
+  and only when — it is event-denominated (S19's denomination
+  discipline; a v1 row's stored expected hours never surface under
+  these names). `ForecastView` gained `expected_peak_gain_pct`
+  (column, then details). The three keys are forecast OUTPUTS and are
+  excluded from `FORECAST_FEATURE_NAMES` via `_LEAKAGE_FEATURES` —
+  a forecaster never trains on its own predictions. A red
+  forecast-calibration mask now pops the three keys alongside the
+  collapse features, so an uncalibrated forecast cannot drive the
+  delegation. Tests: `tests/test_event_priority_wiring.py`.
+- **FLAGGED, not changed:** `collapse_probability_event` (S19) sits in
+  `FORECAST_FEATURE_NAMES` while `collapse_probability_24h` is
+  leakage-excluded. It is a prior forecaster's output of the same
+  family; whether it belongs in `_LEAKAGE_FEATURES` is an open
+  question for the record, left exactly as merged.
+- **S10 gate log ABSENT:** `/tmp/s10-targeted.log` no longer exists
+  (tmp cleared by the restarts). S10 remains HELD; its targeted-run
+  verdict must be produced before any merge of `event/s10-samples`.
+- **S14 exit logic MERGED** (`event/s14-exit` @ 03b3f86 + dedupe
+  9efac04): replay windows default to the cap (fully-observed windows
+  keep exact legacy fixed-slice behavior; unresolved episodes are
+  censored, never zero-graded), exit episodes grade at the cap with
+  live decision logic untouched, and `forecast/cohort_exit.py` gains
+  the compute-only `predicted_peak_exit_signal` (no production
+  consumer, by design — `exit_pacing_enabled` stays False and the
+  social prior stays 1.25, both test-pinned). `falsify_entry_rank.py`
+  keeps its independent 6h MFE horizon with a defensive
+  `forward_hours=24` pin at its replay call (audit §13). S14's
+  duplicate `forecast_event_cap_hours` was deduped at merge — the
+  foundation definition is the single canonical one. 64 tests green
+  on the merged tree (exit signals, exit policy, replay, backtest,
+  config horizon).
+- **S06 censoring-cause taxonomy ADOPTED into the foundation emitter**
+  (integration change, not a merge — S06's module stays unmerged per
+  the predecessor's ruling). `generate_event_labels` now writes an
+  `event_censoring_cause` row beside `event_censored`, values verbatim
+  from validation-spec §2.3 (`censored_unconfirmed_peak` /
+  `censored_thin_evidence` / `censored_history_ended` /
+  `censored_cap_not_reached` — identical to S15's merged
+  `CensoringCause` values, so emitter and grading layer speak one
+  vocabulary). Precedence (integration ruling, S06 semantics):
+  qualifying rise + unconfirmed peak → unconfirmed_peak FIRST (S06's
+  pinned case; outranks thin evidence); cap elapsed without an earned
+  no-event → thin_evidence; cap in future + observed-span density
+  fails → thin_evidence; cap in future + dense + prints reach the
+  generation hour → cap_not_reached; cap in future + dense + prints
+  stopped earlier → history_ended. The cause row is rewritten each
+  run and deleted when the point completes; the counts dict gained
+  per-cause keys. Six tests in tests/test_event_labels.py pin the
+  causes. NOTE for S10's eventual merge: S10's passthrough reads a
+  label type named `censoring_cause`; the foundation's is
+  `event_censoring_cause` — align S10's key at its merge.
+  Label-family verification: 11 of 12 files green on the first pass
+  (incl. the owed tests/test_fast_lane_labels.py and the fixture
+  trio). Two foundation test files pinned the PRE-adoption contract
+  and were updated to it, recorded here rather than silently:
+  tests/test_event_censoring_edges.py asserted a censored point
+  writes EXACTLY [event_censored] — now asserts exactly
+  {event_censored, event_censoring_cause} with the cause in the
+  taxonomy, plus a per-test expected cause for all six edges
+  (flat→cap_not_reached, cap-elapsed-thin→thin_evidence,
+  30%-fall→unconfirmed_peak, at-peak→unconfirmed_peak,
+  no-forward-rows→cap_not_reached, rerun→cap_not_reached with
+  exactly-one-cause-row idempotence); its _COMPLETED_LABEL_TYPES also
+  gained the two peak-bracket types it was missing.
+  tests/test_event_horizon_independence.py asserted the exact 4-key
+  counts dict (now carries the 4 zero cause keys) and a
+  completed-event snapshot of 7 rows — the emitter's completed set
+  has been 9 since the peak-bracket rows landed (foundation), so
+  that expectation was stale independent of this adoption; updated
+  to 9 with the set named. No implementation change resulted from
+  either failure — both were contract assertions, verified against
+  the emitter source. Design doc §1/§2/§6 + appendix updated.
+- **Fixture-seam rewire SCOPED (gates stage; not a simple repoint).**
+  tests/test_event_fixtures.py's expectations span three
+  vocabularies: (i) event semantics that map faithfully onto the
+  foundation emitter (ignition↔event_occurred, forward_max_gain_pct↔
+  event_peak_gain_pct, hours_to_peak/trough↔event_*, event_complete);
+  (ii) bookkeeping with different absence semantics (the fixtures
+  expect a `censored` row present as "0"/"1"; the foundation writes
+  `event_censored` only when censored, plus the cause row); and
+  (iii) legacy outcome labels NO current entry point emits over the
+  cap horizon — executable_peak_gain_s02/s10/s25,
+  harvest_window_start_hours, second_leg, exit_window_feasible_*,
+  collapse/collapse_confirmed — computed by forecast/harvest.py +
+  the legacy label path, window-bound to 24h (fixtures 2/3/4B fail
+  on values, the rest only on bookkeeping, per the file's header).
+  A faithful rewire therefore needs the executable-outcome
+  computation driven over each event's resolution span — that is
+  S10's sample-assembly territory. Sequence the rewire WITH S10's
+  integration (S10 still HELD on its targeted-run gate): seam drives
+  the foundation generator + the outcome writer, translating (i)/(ii)
+  at the seam. If S10 is ultimately ruled not-merged, the fixture
+  file needs its own ruling (translate-and-reduce vs stay red) —
+  do not quietly weaken its expectations.
+- **S07 hazard model MERGED** (`event/s07-hazard` @ 3f8dd1a, clean
+  merge): Kaplan-Meier right-censoring (per-bin risk sets; censored
+  observations never event at the cap — the audit's flagged bias
+  removed), restricted-mean survival time, tiered binning (hourly
+  0–24h, 6-hourly to 168h, daily to 1008h; ≤24h horizons keep the
+  legacy all-hourly shape). **S07↔S08 INTERFACE CROSS-CHECK CLOSED**
+  (queued when S08 landed; verified from both sides' source before
+  merging): S08's `DiscreteHazardModel(int(cap_hours))` lands on
+  S07's positional `forward_hours` alias and resolves to the same
+  horizon; `.fit(times, events)` unchanged; `expected_hours`
+  preserved with its p ≥ 0.5 semantics; `HazardFit.mean_time_to_peak`
+  preserved; new HazardFit fields (bin_edges, censored_count)
+  defaulted and appended last, so positional construction and
+  pre-rebuild pickles still read; `survival_at(hours)` added for the
+  cohort-exit consumer. SHARED DEBT noted by both S07 and S08:
+  test_forecast_engine_trains_and_predicts_collapse and
+  test_phase_conditioned_hazards have never completed anywhere
+  (environment kills, zero failures in everything that finished) —
+  the S08 pre-merge gate run and the gates-stage full run must
+  close them for both branches.
+- **S05 evidence density MERGED + COMPOSITION ADJUDICATED**
+  (`event/s05-density` @ 0f8f09d; merge + integration-resolution
+  commit). S05 branched off 575cef3 and independently created
+  `event_evidence_sufficient(timestamps, *, start, end)` — the same
+  name the foundation had already given its interim predicate
+  `(timestamps, *, start, cap_hours)` (fixed 24h max-gap rule). The
+  auto-merge left both definitions standing, the foundation's
+  shadowing S05's. RULING: S05's span+cadence semantics are the
+  successor (its brief was exactly this redesign; the foundation's
+  was the interim form) — the foundation definition and its
+  `EVENT_EVIDENCE_MAX_GAP_HOURS` constant are retired, S05's is the
+  single definition. Call sites reconciled to pass the episode's
+  true resolution point as `end`, per the landing note's check:
+  the no-event gate passes `end = t0 + cap` (a no-event claim's
+  span IS the whole cap); the censoring-cause helper passes
+  `end = <last forward print>` (the observed span — see the
+  arbitration note below); the legacy
+  `forward_evidence_sufficient` window form delegates as S05
+  shipped it, so all four legacy generator paths and
+  ingestion/coverage.py inherit with zero call-site changes.
+  Composition verified from source: zeros gated by span+cadence,
+  positives ungated, no double-gating (one predicate, one gate per
+  claim). tests/test_event_density.py (the foundation's predicate
+  suite) ported to the `end=` form — all eight verdicts re-derived
+  under S05 semantics BEFORE porting and none flipped (holes/edges
+  fail under both rules; the uniform-24h-cadence case passes by
+  cadence-relativity); its docstring records the supersession.
+  Post-merge arbitration (13-file label family): two failures, both
+  diagnosed to rule-semantics (not bugs) and resolved — (1) the
+  cause helper initially judged density to the GENERATION hour;
+  under S05's strict tail test a stream that printed hourly for
+  48h then stopped read as thin_evidence, where the foundation's
+  24h end-coverage tolerance had read it as history_ended. The
+  density claim's span is the OBSERVED span, so the helper now
+  passes end = last forward print (a dense-to-its-last-print
+  stream is history-ended; a sparse observed span is still thin).
+  (2) test_event_fixture_slow's gap test pinned the retired
+  count/quartile rule (35h gap passed on 299 stamps); under S05
+  the gap is a cadence-local hole and FAILS the 624h span — the
+  redesign's designed flip, verbatim in S05's landing note. The
+  test was rewritten to pin the successor semantics (gap breaks
+  the observed span; the pre-gap span still earns; the full-cap
+  span still fails) and renamed accordingly; the fixture's event
+  tests were untouched and stayed green (positives ungated).
+- **S08 engine fits MERGED — pre-merge gate FULLY GREEN.**
+  mypy clean; test_forecast_inference.py EXIT=0;
+  test_forecast.py 30/30 on the branch, including both
+  long-standing shared-debt tests. The phase test's apparent
+  hangs were diagnosed with faulthandler stack dumps: it was
+  progressing through _train's sequential sklearn fits
+  (initial fits → cross-fitted calibration fits), never stuck —
+  every kill was fleet contention / VM restarts on this shared
+  box (corroborated by S11's verification, whose test_forecast.py
+  chunks completed in as little as 17s uncontended). The debt
+  both S07 and S08 flagged is CLOSED.
+- **S11 schema MERGED + ADJUDICATED** (`event/s11-schema` @
+  44a11f9; merge + integration-resolution commit). The 0044
+  collision resolved by FIELD COVERAGE: the foundation's
+  0044_forecast_event_columns already carried p_event +
+  expected_peak_gain_pct; S11 carried two fields beyond it —
+  p_collapse_event and event_cap_hours — so S11's migration was
+  renumbered to **0045_forecast_event_fields** (down_revision =
+  0044_forecast_event_columns) adding exactly that delta, and its
+  migration test was adapted to seed the post-0044 state and pin
+  that 0045's downgrade drops only its own delta. The clean
+  auto-merge had silently DUPLICATED declarations (the trap in
+  every clean merge of additive blocks): forecast_event_model_
+  version twice in config (foundation's, beside the cap setting,
+  kept) and p_event / expected_peak_gain_pct twice in the
+  Forecast model — deduped to single declarations carrying S11's
+  fuller denomination comment. S11's writer-side repository
+  addition, `upsert_event_forecast`, is ADOPTED as the canonical
+  event writer and the foundation event_engine is rewired to it:
+  its lookup key is identical to upsert_forecast's, it mirrors
+  the event probabilities into the NOT NULL legacy columns
+  exactly as the engine already did by hand, and it additionally
+  fills the p_collapse_event / event_cap_hours columns (making
+  S19's attribute-first extract_p_collapse read live) and stamps
+  details with horizon_semantics/event_cap_hours. Rounding stays
+  at the engine's call site, so stored values are unchanged apart
+  from the two new columns and the two details keys. S12's
+  integration must still collapse any writer it brings against
+  this one — one live event writer at a time.
+- **S09 embargo MERGED** (`event/s09-embargo` @ 085b437, clean
+  merge): Sample.event_end populated at collection from persisted
+  labels (fired + instrumented → ts + max(hours_to_peak,
+  hours_to_trough)); the training split's embargo is per-asset max
+  train span end, span-less samples byte-for-byte the legacy rule.
+  SEAM (1) JUDGED — no fallback re-points to the cap: S09's
+  collector serves LEGACY samples, whose labels are generated over
+  the 24h window, so a legacy negative's censoring time is exactly
+  ts + forecast_forward_hours and a fired-but-uninstrumented
+  legacy sample's outcome is fully determined by that same window
+  end; event samples live in event_engine.py, where the
+  foundation already derives spans from the cap
+  (resolution_hours). Re-pointing the legacy fallback to 1008h
+  would purge honest legacy training sets wholesale. SEAM (2)
+  carried forward for S10: when its two-universe collector lands,
+  event_end population must survive into it, and the EVENT
+  universe's negative/uninstrumented fallbacks take ts + cap
+  THERE (their censoring time under event generation is the cap,
+  not the legacy window).
+
+## EVENT BUILD — GATES STAGE (gates-stage owner, 2026-12-02)
+
+- **S12 writer/API ADJUDICATED — NOT MERGED (superseded, not
+  defective).** Reviewed from the commit itself (0764e3c; its
+  completion report never reached the parent) and verified on its
+  own branch: its 10 writer-event tests pass and the api+schema
+  neighbors pass (25). The ruling is duplication, per the same
+  pattern as S01/S03/S04/S06. S12 branched before S11 landed and
+  before the foundation writer existed in its world; by landing
+  time its whole brief was already covered on the integrated tree
+  by richer implementations:
+  - *Writer:* S12 extends `upsert_forecast` with optional
+    `p_event` / `event_cap_hours` / `censoring` kwargs (details
+    mirror + hasattr-guarded column carry). The canonical event
+    writer is S11's adopted `upsert_event_forecast` — the only
+    live event writer, called solely by
+    `forecast/event_engine.py` — which fills ALL FOUR event
+    columns (p_event, p_collapse_event, expected_peak_gain_pct,
+    event_cap_hours), mirrors the legacy NOT NULL columns, and
+    stamps details `horizon_semantics="event_cap"` +
+    `event_cap_hours`. S12's path would be a second event-writing
+    mechanism with divergent conventions (no p_collapse_event
+    column, no event_cap_hours column, no horizon_semantics
+    stamp, an unconsumed `censoring` details key) — exactly what
+    the one-live-writer rule forbids. Verified from source:
+    nothing in the integrated tree calls `upsert_forecast` with
+    event kwargs (its only caller is the v1 engine) and nothing
+    references S12's `forecast_p_event` /
+    `forecast_event_details` / `EVENT_CENSORING_*` additions.
+  - *API mirror:* S19's `ForecastRow` already carries `p_event`
+    + `denomination`, filled in `api/main.py::_forecast_row` via
+    the denomination contract (`view_forecast` →
+    `extract_p_event`, column-then-details). S12's
+    model-validator backfill duplicates that fallback for a
+    carrier (details-mirrored p_event) the canonical writer
+    never produces.
+  - *Readers:* `forecast_p_event` duplicates S19's
+    `extract_p_event`; `forecast_event_details`' `censoring`
+    provenance has neither a producer on the canonical path nor
+    a consumer. The engine.py comment hunk is NOT adopted: its
+    premise (event emission through the v1 emission block) is
+    false on this tree — emission lives in
+    EventForecastEngine → `upsert_event_forecast` — so the
+    comment would mislead.
+  - **S19 cross-check ANSWERED from source:** v2 collapse is
+    stored in the `p_collapse_event` **column** by
+    `upsert_event_forecast`; S19's `extract_p_collapse` reads
+    that attribute first, then `details["p_collapse_event"]`,
+    then the stored `p_collapse_24h` column — live and correct.
+    `p_event` likewise: the column (filled by the canonical
+    writer) is the primary carrier S19 reads; the details
+    fallback exists in the contract but the canonical writer
+    does not mirror p_event into details. S12 introduces no
+    third location for either value. No reconciliation needed.
+
+- **S10 sample assembly ADJUDICATED — NOT MERGED (superseded, not
+  defective); its census discipline HARVESTED into the event
+  engine.** Verdict evidence regenerated on its branch (the held
+  gate log was wiped by restarts): `test_event_sample_assembly.py`
+  + `test_forecast_inference.py` 16 passed, `test_forecast.py` 28
+  passed, exit 0 — the branch is green on its own terms. The merge
+  the stage brief prescribed (two recorded alignments) was NOT
+  executed, because source analysis showed the alignments are
+  insufficient and the brief's premise (align two seams) does not
+  survive contact with the code:
+  - S10 was built against S06's unmerged emission vocabulary,
+    which differs from the foundation emitter's in more places
+    than alignment (a) names: its censored constant is `"censored"`
+    (foundation writes `event_censored`), and its `_event_sample`
+    requires the legacy outcome names (`ignition`, `collapse`,
+    `forward_max_gain_pct`, `hours_to_peak`) at resolved points —
+    foundation event points carry NONE of those; they carry the
+    `event_*` family. Merged with only the recorded alignments,
+    completed event points would be counted
+    `resolved_missing_labels` and excluded, and censored points
+    would fall through to S10's legacy universe and vanish from
+    its census — the assembly would misreport the integrated
+    emitter's population while appearing to work.
+  - The integrated `EventForecastEngine._collect_event_samples`
+    already performs event assembly against the foundation
+    vocabulary (reads only the `event_*` family, counts censored
+    points, excludes them from training, per-sample
+    resolution-time purge in its split). Nothing on the integrated
+    tree consumes S10's `y_event` / `hours_to_peak` /
+    `peak_gain_pct` sample fields. Same pattern as S01/S03/S04/
+    S06/S12: a parallel implementation of a brief the foundation
+    already covers.
+  - **S09 seam (2) closes as MOOT:** it existed to keep
+    `event_end` flowing into S10's collector; the collector never
+    lands. S09's `event_end` population stays where it was merged
+    (the v1 split).
+  - **Harvest (the two genuine gaps S10's design identified in
+    the integrated engine):** `_collect_event_samples` now returns
+    an `EventAssembly` (samples + census) instead of
+    `(samples, censored)`: censored points are counted BY CAUSE
+    (`event_censoring_cause` added to `_EVENT_LABEL_TYPES`; a
+    censored point without a cause row lands in the explicit
+    `cause_unrecorded` bucket), a completed point missing
+    `event_occurred` is counted as `resolved_missing_labels`
+    instead of silently skipped, and a completed point without
+    usable features is counted as `completed_missing_features`.
+    Every `run()` return that carries `censored` now also carries
+    `censored_by_cause` / `resolved_missing_labels` /
+    `completed_missing_features`, so the Stage-7 census reports
+    them. Tests: the existing assembly test updated to the new
+    return type (assertions preserved, census zeros asserted) +
+    a new census test pinning every bucket and the run()-level
+    surfacing. Event family after the harvest: 194 passed.
+    S10's branch and its tests stay on record unmerged.
+
+- **Fixture seam REWIRED — 9/9 acceptance fixtures pass; one
+  expectation CORRECTED under ruling (5B exit-window s02).** The
+  seam in `tests/test_event_fixtures.py` now drives two production
+  writers under one verdict, per the gates-stage scoping: the
+  foundation event generator runs at each fixture's own generation
+  time and decides the point's resolution; the legacy outcome
+  writer (the production per-point primitives `forward_path` /
+  `harvest_path` / `exit_window_feasible`, composed exactly as
+  `seed_labels_at_feature_timestamps` composes them) describes a
+  point in the legacy vocabulary ONLY when the event generator
+  completed it, computed over the cap-horizon path — its
+  completion verdict replaces the window-era evidence gates (the
+  foundation gates a no-event zero on `event_evidence_sufficient`
+  over the whole cap, an event on peak confirmation). Censored
+  points carry no outcome rows. Bookkeeping is translated at the
+  seam (`event_censored`-only-when-censored →
+  explicit `censored` "1"/"0"; `event_complete` likewise). No
+  expectation was weakened.
+  - **5B ruling — expectation corrected, `exit_window_feasible_
+    s02` "1" → "0":** with the seam faithful (verified two ways:
+    the seam AND the production seed writer run natively on the
+    fixture both compute "0"), the original expectation contradicts
+    the merged S14 semantics it purports to pin. The exit window
+    is judged at each size's executable-peak row; at f=0.02 the
+    thin spike row still wins the argmax (fill 1.0 vs a flat
+    row's 0.9804, `_exec_price` verified numerically), and at
+    that row the depth leg (D ≥ 50% of episode peak depth) fails:
+    $2k < $50k. At f=0.10 the spike's fill (0.333) loses to the
+    flat rows (0.909), so s10 stays "1" — the asymmetry is the
+    mechanism, not noise. S20's expectation rested on the
+    seed-fixture docstring's constant-depth claim ("legs pass at
+    f=0.02/0.10 in every non-censored fixture"), which the 5B
+    depth override voids; that docstring and the 5B comment are
+    corrected in the same commit. The correction runs in the
+    mission's direction — a peak you cannot sell into is not a
+    feasible exit — and the production code was NOT changed to
+    fit the test.
+
+- **FULL GATE — FAILED at step 1 (`ruff check .`); sequence
+  STOPPED per the stage brief (no push, no deploy).** Before the
+  gate, a mechanical `ruff format` pass normalized 13 drifted
+  files (commit de223cb; line joins/splits only — the parallel
+  branches were formatted under a shorter line length than the
+  repo config). The gate (log:
+  `~/workspace/event-build/gate-run.log`) then failed its first
+  step with 6 lint errors, all pre-existing in merged stream
+  code, none in gates-stage files:
+  - `forecast/hazard.py:135` and `:167` — B905 `zip()` without
+    `strict=` (offset zips `zip(edges, edges[1:])`; the correct
+    mechanical fix is an explicit `strict=False`).
+  - `tests/test_fast_lane_labels.py:87` — B905, same shape.
+  - `tests/test_event_fixture_fast.py:79` — F841 unused
+    `t_hours` assignment.
+  - `tests/test_event_migration.py:58,59` — UP017
+    `datetime.UTC` alias (ruff autofixable).
+  Remedy is six mechanical edits + a full gate re-run from the
+  top; NOT applied — the stage brief reserves that call ("a
+  failed gate stops the sequence"). Steps 2–6 of the gate
+  (format check, mypy, broken imports, declared deps, lock sync,
+  pytest + coverage) never ran, so the tree has NO full-gate
+  verdict yet. Event-family status at the stop: 194 passed +
+  fixtures 9/9 (see above). Stages 5–7 (push, deploy, full run +
+  census) are blocked on a green gate.
+
+- **FULL GATE RE-RUN — six lint fixes APPLIED under parent
+  authorization; gate now fails at step 3 (typecheck), sequence
+  STOPPED again per the brief.** The six authorized mechanical
+  fixes are commit e43d313: `strict=False` pinned on the three
+  offset zips (hazard.py:135 — wrapped by `ruff format`, same
+  expression — and :167; test_fast_lane_labels.py:87; each zip
+  verified as a consecutive-pair offset zip, unequal by
+  construction), F841 unused `t_hours` removed
+  (test_event_fixture_fast.py:79), UP017 `timezone.utc` →
+  `datetime.UTC` (test_event_migration.py:58,59; the UP017
+  autofix's unsorted import + now-unused `timezone` import were
+  completed by the same mechanical import-organization pass —
+  direct fallout of the authorized fix, no other content). Gate
+  re-run from the top (log:
+  `~/workspace/event-build/gate-run-2.log`): step 1
+  `ruff check .` PASS, step 2 `ruff format --check .` PASS
+  (486 files), step 3 `make typecheck` FAIL — one pre-existing
+  mypy error outside the authorized six, in foundation code:
+  `ingestion/fast_lane.py:235` — `float(latest.price_usd)` where
+  mypy reads `price_usd` as `float | None` (the line-219
+  comprehension filter `if r.price_usd` narrows at runtime but
+  not for the type checker; the sibling `entry_row.price_usd`
+  use is guarded at :234). Steps 4–6 (broken imports, declared
+  deps, lock sync, pytest + coverage) never ran — still no
+  full-suite verdict. NOT fixed here: the continuation grant
+  covers only the six lint items and orders a stop on any mypy
+  error. Stages 5–7 remain blocked; the remedy is a one-line
+  narrowing fix in fast_lane.py (guard or assert on
+  `latest.price_usd`, mirroring :234) plus a gate re-run from
+  the top, on the parent's authorization.
+
+- **FULL GATE RE-RUN 2 — narrowing fix APPLIED under parent
+  authorization (gates-stage final owner, 2026-12-02).** The
+  condition was verified from source before touching the line:
+  `rows` at fast_lane.py:219 is built by the comprehension
+  filter `if r.price_usd`, so every surviving row — `latest`
+  included — carries a truthy (non-None, non-zero) `price_usd`;
+  the filter guarantees non-None at :235 at runtime. The fix is
+  exactly one line: the :234 guard now reads
+  `if entry_row.price_usd and latest.price_usd:`, mirroring the
+  existing guard idiom; the added conjunct is always true at
+  that point, so runtime behavior is unchanged. Targeted
+  verification before the full re-run: `mypy ingestion` —
+  Success, no issues in 18 source files. Gate re-run from the
+  top follows; its verdict is recorded when it lands.
+
+- **FULL GATE RE-RUN 2 VERDICT — steps 1–6 PASS; step 7
+  (pytest) STOPPED on an environmental disk-full, NOT a test
+  failure; sequence STOPPED per the brief (no push, no
+  deploy).** Log: `~/workspace/event-build/gate-run-3.log`.
+  `ruff check` PASS, `ruff format --check` PASS (486 files),
+  `make typecheck` PASS (214 source files, zero issues — the
+  narrowing fix holds in the full run), broken-imports PASS,
+  declared-deps PASS, lock-sync PASS. Pytest (run with `-x`)
+  progressed past 71% with every executed test passing, then
+  stopped at `tests/test_rescore_compare.py::
+  test_compare_implies_dry_run`: the test died inside a
+  structlog print with `OSError: [Errno 28] No space left on
+  device` — no assertion failed. Proven environmental:
+  `/tmp` is a 512 MB tmpfs and this run's own pytest basetemp
+  (`/tmp/pytest-of-root/pytest-0`, 769 per-test dirs) had
+  filled it to 100%. The debris was this run's alone and has
+  been removed (`/tmp` back to 1%). Remedy, on the parent's
+  authorization: re-run the gate from the top with `TMPDIR`
+  redirected off the tmpfs onto the overlay filesystem (the
+  campaign-standard workaround every stream used), so the
+  basetemp cannot fill the shared 512 MB again. Because
+  pytest ran with `-x`, the suite past the stop point
+  (~29%, incl. the rescore file's remainder) has no verdict
+  yet; nothing about the stop implicates the code.
+
+- **FULL GATE RE-RUN 3 VERDICT — steps 1–6 PASS; step 7
+  (pytest) FAILED on one real test failure; sequence STOPPED
+  per the brief (no push, no deploy).** Log:
+  `~/workspace/event-build/gate-run-4.log`. (The run's first
+  attempt died instantly on `ruff: not found` — the gate needs
+  the campaign venv on PATH; the recorded run used
+  `PATH=~/workspace/hype-venv-tmp/bin`, `VENV=~/workspace/
+  hype-venv-tmp`, and `TMPDIR` redirected to the worktree's
+  `.tmp/gate-tmp` per the authorized remedy — `/tmp` stayed at
+  1% throughout, so the environmental disk-full did not
+  recur.) `ruff check` PASS, `ruff format --check` PASS,
+  `make typecheck` PASS, broken-imports PASS, declared-deps
+  PASS, lock-sync PASS. Pytest (run with `-x`) progressed to
+  ~94% with every executed test passing, then halted on:
+  `tests/test_staleness_guard.py::
+  test_forecast_probability_fresh_is_returned` — the test
+  asserts `FeatureFactory()._forecast_probability(...) ==
+  0.42`; the actual return is `(0.42, '24h')`. The VALUE is
+  correct and correctly denominated; the assertion predates
+  S19's merged interface change, under which
+  `_forecast_probability` returns `(value, denomination)` by
+  design (S19's report states the contract explicitly; the
+  factory publishes exactly one of the two collapse features
+  per row from that tuple). Classification: a stale test
+  expectation against a deliberate, merged signature change —
+  not an environmental failure and not, on its face, a
+  production-code defect. The gates-stage execution owner is
+  NOT authorized to change code (test files included), so the
+  sequence stops here. Files collected after
+  test_staleness_guard.py (~6% of the suite) have no verdict.
+  Remedy, on the parent's authorization: update the test's
+  expectation to the tuple contract (and check the file's
+  sibling `_forecast_probability` assertions for the same
+  staleness), then re-run the full gate from the top. Stages
+  5–7 remain blocked on a fully green gate; Stage 5's
+  inventory stands verified (local main: the seven named
+  modified files + untracked `backup_db.py`; main is an
+  ancestor of `event/integration`, so stash → fast-forward →
+  pop holds).
+
+- **FULL GATE RE-RUN 4 — stale expectation FIXED under parent
+  authorization; FULL GATE GREEN (gates-stage closing owner,
+  2026-12-02).** The tuple contract was verified from merged
+  source before touching any test: `FeatureFactory.
+  _forecast_probability` returns `tuple[float | None,
+  str | None]` — `(value, denomination)` — by design
+  (docstring + the denomination contract in
+  `common/forecast_denomination.py`); its production caller
+  (factory.py:608) unpacks the tuple. The fix is test-only
+  (commit 63af1c4): `test_staleness_guard.py`'s fresh case now
+  expects `(0.42, "24h")` and — same staleness, caught by the
+  authorized sibling sweep before it could fail the re-run —
+  the stale case now expects the unknown pair `(None, None)`
+  instead of bare `None`. Repo-wide sweep for the same
+  pattern: `tests/test_event_consumers.py` already asserts
+  the tuple (S19's own updated suite); no other test asserts
+  the old scalar contract. No production code changed. Gate
+  history of this closing run, for the record: run 5 (log
+  `gate-run-5.log`) passed steps 1–6 and was SIGTERM'd at
+  ~15% of pytest by a runtime restart — environmental, no
+  test failed; run 6 was therefore launched detached
+  (setsid/nohup) with the same recorded environment
+  (log: `~/workspace/event-build/gate-run-6.log`). **Run 6
+  verdict: `make gate` exit 0 — ALL SEVEN STEPS PASS:**
+  ruff check, ruff format --check, typecheck, broken
+  imports, declared deps, lock sync, and pytest to 100%
+  (1,914 tests collected; with `-x` in force, reaching
+  100% with passes and skips only is itself proof of zero
+  failures; coverage 82.35% against the 75.7% requirement).
+  The `-q` count line was not captured in the log; the
+  verdict stands on the gate's own exit code. (The
+  `.pytest_cache` lastfailed entry naming
+  `test_event_fixture_slow.py::
+  test_gap_does_not_break_density_over_observed_horizon`
+  is a stale remnant: that test was renamed in the S05
+  arbitration and no longer exists under that nodeid —
+  verified directly.) Stages 5–7 proceed on this verdict.
+
+- **STAGE 5 — PUSH DONE (2026-12-02).** Local main's
+  inventory re-verified before touching anything: exactly
+  the seven named modified files (the five VPS-matching
+  live fixes + `ops/notifier.py` / `tests/test_notifier.py`,
+  the stopped backport) + untracked `backup_db.py`; main
+  (575cef3) an ancestor of `event/integration`. Stash →
+  fast-forward main to ee6f5d2 → pop: the pop auto-merged
+  the local edits onto the new base with no conflicts, and
+  the post-pop status matches the pre-merge inventory
+  exactly (same seven files, all unstaged; the backport
+  pair was never staged or committed). One environmental
+  repair en route: the push first failed on SSH host-key
+  verification — a VM replacement had emptied `/root/.ssh`
+  (ssh resolves its config there, not `$HOME/.ssh`); the
+  documented remedy (re-copy config + keys from
+  `/home/hatch/.ssh`) restored it, and the accepted host
+  key matches GitHub's published fingerprint. Push:
+  `575cef3..ee6f5d2 main -> main`. Remote tip verified by
+  TWO INDEPENDENT READS, both
+  `ee6f5d2537f2186ea02b6c6830bde3ef33f42f80`: (1)
+  `git ls-remote origin refs/heads/main` over SSH;
+  (2) the GitHub API (`list_commits` on main, newest
+  first) via the connector. Stage verdicts from here are
+  recorded on `event/integration`; main will be
+  fast-forwarded to the final integration tip and pushed
+  once more at the end so the repo ledger carries the
+  complete record (docs-only delta).
+
+- **STAGE 6 — DEPLOY BLOCKED AT THE MERGE STEP (2026-12-02;
+  explicit user go-ahead required before proceeding).**
+  Completed and verified: release bundle built from main
+  (ee6f5d2) by `scripts/build_release_bundle.sh` —
+  `~/workspace/event-build-release/hype-coin-ee6f5d2537f2.
+  bundle`, sha256 `4bbaed09b9f1be1db22c393826dc9517616fb
+  512115ef42fcbb16fb2dd90a0b4`, 5,012,621 bytes; shipped
+  to the VPS via the driver `put` and the sha256
+  re-verified identical on the VPS. Pre-deploy snapshot:
+  VPS HEAD `575cef3ab8f63a2c1d6dc3b5de117f52f5d7859d`,
+  six tracked modifications (the runbook's six:
+  config.py, whale_tracker.py, data_quality.py,
+  service.py, mempool/evm.py, ops/notifier.py) + the
+  expected untracked survivors (.env.bak-20261201,
+  .serpent-branch, backfill-prep/, backup_db.py, six
+  *.bak-20261201). Fresh DB backup taken:
+  `/opt/serpent/data/backups/serpent-backup-
+  20261203T022255Z/serpent.db`. Fetch completed: the
+  bundle was copied to /tmp on the VPS (the serpent user
+  cannot traverse /home/ubuntu, mode 750) and
+  `git fetch` as serpent landed FETCH_HEAD =
+  ee6f5d2537f2186ea02b6c6830bde3ef33f42f80. **The merge
+  was NOT run:** at that point a system execution-risk
+  check flagged the fetched bundle content, and the
+  governing instruction is to stop and obtain the user's
+  explicit go-ahead before processing content that can
+  run code (the merge, the service restart/migration,
+  and the Stage 7 pass all execute it). The VPS is in a
+  clean, safe state: service still active on the
+  pre-deploy code (575cef3), no working-tree change (a
+  fetch touches no files), backup in place. Stages 6
+  (merge onward) and 7 are pending Dither's explicit
+  go-ahead, relayed through the parent.
+
+- **STAGES 6–7 — DEPLOY EXECUTED + LIVE (2026-12-03;
+  deploy execution owner, on Dither's explicit go-ahead
+  given 2026-12-03 05:11 PST).** Step 0 re-verified the
+  staged state ~11h after staging and found NO drift:
+  VPS HEAD 575cef3, FETCH_HEAD ee6f5d2, status exactly
+  the six runbook modifications + the expected untracked
+  survivors, the 20261203T022255Z DB backup present,
+  service active on pre-deploy code. Pre-deploy census
+  recorded for comparison: forecasts gbm-hist-v1 only,
+  182,464 rows / 9,535 assets; labels 1,314,450 rows
+  across 15 legacy types, zero event rows; live DB
+  alembic at 0043; no event columns.
+  - **Merge:** merge-base(HEAD, FETCH_HEAD) == HEAD, so
+    the merge was a fast-forward. The six live fixes
+    were stashed (`pre-deploy-live-fixes-20261203`),
+    HEAD fast-forwarded 575cef3 → ee6f5d2, and the
+    stash popped with NO conflicts — post-merge status
+    is byte-identical in shape to the pre-deploy
+    snapshot (same six modifications, same untracked
+    survivors, now on the ee6f5d2 base). No reset, no
+    force-checkout. All six merged files compile;
+    config.py carries the event settings
+    (`forecast_event_cap_hours`,
+    `forecast_event_model_version =
+    "gbm-hist-v2-event"`).
+  - **Restart + migration verify:** service restarted
+    2026-12-03 13:14:20 UTC; the boot ran alembic
+    0043 → 0044_forecast_event_columns →
+    0045_forecast_event_fields; live DB alembic head
+    is now `0045_forecast_event_fields` and all four
+    event columns exist on forecasts (p_event,
+    expected_peak_gain_pct, p_collapse_event,
+    event_cap_hours). New process cycled normally
+    (NRestarts 0; only routine crawler 429 warnings).
+    The event layer fired inside the service's own
+    first cycle (event label rows observed_at
+    13:16:06 UTC), not only in the manual pass.
+  - **Full pass (Stage 7):** service stopped; the
+    proven driver `/tmp/vps_generate.py`
+    (`ForecastEngine().run()`, PYTHONPATH=/opt/serpent,
+    as serpent) ran detached ~74 min; service
+    restarted after, active, NRestarts 0. Run verdict
+    `status: ok`. V1: 71,095 samples, 9,535 forecasts,
+    new model `forecast_gbm-hist-v1_20261203_142845.pkl`
+    deployed by its comparison gate; run-reported
+    test-slice precision@10 1.0 (6,075 real test
+    samples — a training-time metric, NOT a validation
+    verdict), calibration_error 0.0964, median lead
+    0.80h.
+  - **First live event census:** event labels exist
+    on the live DB for the first time. Completed
+    points 5,539 — ALL events (`event_occurred` =
+    "1" × 5,539; the full completed family × 5,539:
+    event_complete, event_hours_to_peak/trough,
+    event_peak_gain_pct, post-peak + forward-max
+    drawdown, peak bracket + interval-censored).
+    Censored points 231,132 (`event_censored` = "1"
+    only, per the absence semantics), each with a
+    cause row: history_ended 109,038,
+    cap_not_reached 84,475, thin_evidence 27,941,
+    unconfirmed_peak 9,678. EventAssembly from the
+    run payload agrees with the DB exactly and adds
+    `resolved_missing_labels` 0 and
+    `completed_missing_features` 0 — no completed
+    point was lost in assembly. Labels total
+    1,928,562 (pre-deploy 1,314,450). Forecasts:
+    v1 191,999 rows / 9,535 assets (+9,535, exactly
+    the pass's writes); **v2-event rows: 0.**
+  - **Why zero v2 forecasts — the designed outcome,
+    recorded plainly:** `event_forecast` returned
+    `insufficient_data / single_class_event_target`
+    (samples 5,539, events 5,539, forecasts 0). A
+    completed NO-event requires a fully observed cap
+    span (the no-event gate's span IS the whole
+    1008h cap, S05 semantics); snapshot history
+    begins 2026-11-30, so no decision point can have
+    earned one yet — every non-event point is still
+    legitimately censored, and the classifier's
+    target is single-class. The engine refused to
+    train rather than fabricate, exactly as the
+    foundation's honest-data-limit entry predicted.
+    The earliest cap-complete no-event points can
+    appear once the oldest decision points
+    (~2026-11-30) accumulate 1008h of forward
+    evidence (≈ 2027-01-11); v2 forecasts follow
+    once both classes exist with ≥
+    `forecast_event_min_samples` (30) completed
+    samples. Until then the event layer's live
+    product is the label census itself, accumulating
+    every cycle.
+  - **Health:** `system_health` latest rows all
+    `ok` post-restart (write_queue, geckoterminal,
+    dexscreener, website_probe). The three pending
+    amendments (F1–F6 wiring, global reframe,
+    gain-relative confirmation) were NOT touched.
+    This entry is the final deploy record; main is
+    fast-forwarded to carry it (docs-only delta).
+
+## MISSION REFACTOR TASK 12 — SMART-MONEY GATE (12a) + BUNDLE FLAG (12c) — 2026-11-28
+
+- **12a gate instrument landed:** `scripts/case_control_smart_money.py`
+  — the case-control test of spec §3 item 5 on the only data the lake
+  has (per-wallet trade/PnL history does not exist; `models.Holder` is
+  snapshots only). Decision points are `forward_max_gain_pct` label
+  timestamps; a case is a point at >= 1.0. A point is *converged* when
+  >= 3 of its early holders (holders within 6h pre-decision, on rows
+  observed by the decision) are *repeat winners* — early holders of
+  >= 2 prior cases, the winner set built strictly from decisions
+  earlier than the point judged (same-timestamp points never certify
+  each other; a wallet whose first case-win lands after a decision
+  point does not count for that point). Gate: converged pump share
+  >= 3x the matched-control pump share (controls = non-converged
+  points in the same day + liquidity-depth decile stratum) with
+  n >= 30 converged points; exit 0 authorizes 12b, exit 1 cancels it
+  (plan Step 2). The report also records the spec's case-side
+  formulation (convergence share among cases vs matched non-case
+  controls) for the record; the verdict is the plan's pump-share
+  criterion. The convergence count k = 3 is spec §3 item 5's ">= 3
+  profitable-wallet entries"; the window is the plan's 6h (holder
+  snapshots are the only data that exists), not the spec's 30 minutes.
+- **Live verdict UNMEASURED:** the gate has NOT been run against real
+  data — no copy of the live DB exists on this VM (the configured
+  database is a PostgreSQL at 127.0.0.1:5432 that is not running here;
+  verified 2026-11-28), so no report files exist. Unit-tested on
+  seeded fixtures only (`tests/test_smart_money_gate.py`: the plan's
+  point-in-time pinning test, observed-at discipline, as-of
+  exclusion, decile matching, pass / low-ratio / thin-sample
+  verdicts). Deployment-step follow-up: run
+  `python scripts/case_control_smart_money.py` against the live DB
+  and record the verdict here verbatim; exit 0 authorizes the 12b
+  build, exit 1 cancels it.
+- **12b NOT built — gated, not deferred-silently:** the point-in-time
+  wallet-PnL table (migration 0044), `forecast/wallet_pnl.py`, and
+  the `smart_money_convergence` feature exist only on a recorded
+  live exit-0 verdict, which does not exist. Building them on an
+  unmeasured gate would be building on sand; the build waits on the
+  deployment-step run above. `[verified 2026-11-28]`
+- **12c bundle flag landed:** `EntryCandidate.bundle_flagged` —
+  `rank_entry_cohort` records a cohort row's `launch_bundle_share`
+  raw in `components` (not a rank component; never enters the sum)
+  and flags at >= `Settings.entry_bundle_share_threshold` (0.30, new
+  field). Informational in v1: the flag never changes the rank
+  (pinned by test — same order, same rank sums with and without the
+  key). Threshold reconciliation, per the plan: 0.30 governs the
+  same-block bundle share; spec §3 item 4's 40% governs the
+  funding-cluster share (early float held by wallets sharing a
+  funding source) — different measures of different things; the
+  cluster build stays deferred to its own timeframe and neither
+  number was "fixed."
+- **12c coverage is ZERO today, recorded plainly:** no
+  launch-transaction data persists anywhere in the lake (no
+  per-transaction table — market snapshots carry aggregate buy/sell
+  counts only — and the word "bundle" appeared nowhere in the
+  codebase before this task), and no `IgnitionEvent.details` payload
+  carries a bundle share: `radar/ignition.py`'s three event types
+  persist aggregate launch metadata only (buy/sell counts, ratios,
+  reserve prints). The plan Step 5 fallback is implemented as the
+  extraction seam `scoring/entry_rank.py::launch_bundle_share`, which
+  reads the key from `IgnitionEvent.details` where a future producer
+  writes it and returns None otherwise; the share is never inferred
+  from aggregates (a sniper burst's buy count is not a bundle share).
+  The Task 5 falsification re-run "with the flag recorded" is
+  likewise deployment-gated and currently vacuous: replay feature
+  dicts cannot carry the key until a producer exists.
+  `[verified 2026-11-28]`
+
+## MISSION REFACTOR TASK 11 — `scores_validated` RETIRED, SPLIT GATES LIVE — 2026-11-28
+
+- **Gate retirement** (`validation/status.py`): `scores_validation_status`
+  is deleted, not deprecated. New `mission_validation_status()` merges
+  `entry_validation_status()` (Task 6) + `exit_validation_status()`
+  (Task 8); the keys `scores_validated` / `scores_validation_reason` /
+  `scores_validation_report` no longer exist on any surface. The
+  collapse-side cells the old gate read stay in the harness as exit-side
+  diagnostics (spec §6), not as a gate.
+- **Consumers migrated:** all six `**scores_validation_status()` spreads
+  in `api/trading_routes.py` (`/paper/candidates`, `/trading/arm`,
+  `/trading/status`, copy signal / approve / recover) now spread
+  `mission_validation_status()`; the Streamlit banner in
+  `ui/trading_view.py` reports entry and exit validation as two separate
+  lines with their own reasons.
+- **Entry-phase alerts** (`pump_physics/engine.py`): `_ALERT_PHASES`
+  gains `IGNITION` and `PARABOLIC` alongside `COLLAPSE` / `RUGGED` /
+  `DEAD`. Entry transitions fire the same one-shot, deduped
+  `lifecycle_transition` alert (`lifecycle:{event.id}` ref,
+  `ops.alert_quality.alert_generation_allowed` unchanged) with an
+  entry-framed message naming the phase and the same evidence fields.
+- **Mission language:** README headline rewritten to the two-front
+  mission (entry = new moons, exit = harvest) with GREEN redefined as
+  "no exit signal yet," never "safe"; `docs/blueprint.md`'s
+  phase-transition framing promoted to the ratified repo-wide mission
+  statement.
+- **Current gate output** (repo `reports/`, quoted from
+  `mission_validation_status()` on 2026-11-28): `entry_validated: false`
+  and `exit_validated: false` — the newest report
+  (`validation-2026-11-14-v2-relabel.json`) predates the entry/exit
+  evaluators, so every required entry and exit cell reads missing.
+- **Tests:** `tests/test_mission_status_surface.py` (new: merge shape,
+  `/trading/status` + `/paper/candidates` carry two flags and no old
+  keys, banner names both reasons); `tests/test_scores_validation_surface.py`
+  rewritten to the new keys (incl. stale-forecasts precedence through
+  the merge); `tests/test_pump_physics.py` extended — SEEDING → IGNITION
+  and IGNITION → PARABOLIC each fire exactly one deduped alert, and the
+  terminal-alert test's premise updated (IGNITION now alerts; COLLAPSE
+  still fires its own, once). `tests/test_paper_api.py` key-set
+  assertion updated to the six new keys. `[verified 2026-11-28]`
+
+## MISSION REFACTOR TASKS 9/16 SEAM — DISTRIBUTION VOTES WIRED INTO EXIT POLICY — 2026-11-28
+
+- **Wiring landed** (`trading/exit_policy.py`): `ExitSnapshot`
+  gains `distribution_votes: DistributionVotes | None = None`
+  (None = neutral). In the armed-tranche layer only, votes with
+  `DistributionVotes.accelerates` true (≥ 2 of 3, per Task 16's
+  derivation in `features/factory.py::distribution_votes`) scale
+  the tranche — pacing-sized or fixed-fraction alike — by the
+  pace multiplier `_ACCELERATE_PACE_MULTIPLIER = 2.0` (module
+  constant; the plan names no Settings field for it and the
+  pinned tests fix the value: 0.25 → 0.5 fixed-fraction,
+  0.10 → 0.20 depth-capped), still clamped to the full remainder.
+  The votes are consulted nowhere else: arming reads only flow
+  rollover + buyer stall, so unarmed votes change nothing and
+  votes alone never fire an exit. This closes the deferral
+  recorded in the Task 16 entry below.
+- **Tests:** `tests/test_exit_policy.py` —
+  `test_accelerate_votes_pull_tranche_forward_only_when_armed`
+  (unarmed + 2 votes → hold, still unarmed, nothing sold; armed
+  + 2 votes → tranche doubles; armed + 1 vote → baseline) and
+  `test_accelerate_votes_scale_the_depth_capped_tranche`
+  (pacing on: capped 0.10 → 0.20). Full `test_exit_policy.py` +
+  `test_distribution_features.py` green; ruff + mypy clean on
+  touched files. `[verified 2026-11-28]`
+- **Known gap — stored harvest labels are forecast-engine only:**
+  the stored `executable_peak_gain_s02/s10/s25` labels are
+  written only by `forecast/labels.py`'s two engines
+  (`generate` and `seed_labels_at_feature_timestamps`, via
+  `harvest_label_specs`). The `data_lake/labels.py` dense and
+  replay paths have NO harvest wiring — they never write the
+  executable-peak labels. Stored-label consumers therefore see
+  forecast-engine episodes only: e.g. the Task 15 depth-lead
+  study (`scripts/depth_lead_study.py`) selects its population
+  by the stored `executable_peak_gain_s10` label, so its
+  episodes are the forecast engines' decision points, not the
+  data-lake paths'. Task 9's replay loader is UNAFFECTED — it
+  reads no stored harvest labels and recomputes the executable
+  peak per entry via `forecast.harvest.harvest_path`.
+
+## MISSION REFACTOR TASK 16 — DISTRIBUTION ENSEMBLE — 2026-11-28
+
+- **Step 1 verification — BRANCH A (deltas reconstructible):**
+  `storage/models.py::Holder` stores `balance` per (asset, wallet,
+  ts, source) with an `observed_at` column, and both holder ingest
+  paths (`_ingest_solana_holder_snapshots`,
+  `_ingest_evm_holder_snapshots`) write per-wallet rows hourly
+  (`ts = floor_to_hour`) via `insert_holder_once` — so deltas are
+  the difference of consecutive per-wallet balances, derived at read
+  time; no delta column exists and none is needed. Branch B (delta
+  capture) was NOT built: the capture already exists at ingest, and
+  a second capture table would duplicate it. Full finding, density
+  queries, and the synthetic-population execution proof (DENSE
+  10/10 top-10 coverage, SPARSE no pair, CHURN 0/10 — continuity,
+  not snapshot count, is the binding constraint):
+  `reports/holder-delta-verification-20261128.md`. Live-population
+  density is NOT measured — no copy of the live DB exists on this
+  VM (same constraint as Tasks 0/5/13/15); the queries ride to the
+  deployment step, and per Task 0's rule the ensemble is not graded
+  on live data until they run. Structural bound recorded: scan
+  selection is the freshest `updated_at` assets only
+  (`solana_holder_scan_limit = 1`, `evm_holder_scan_limit = 2`).
+- **Features landed** (`features/factory.py`, SQL path, factory
+  idiom; names appended to `FEATURE_NAMES`/`FEATURE_LABELS`):
+  `top_holder_net_flow` (Δbalance summed over the decision-time
+  top 10 via `_holder_balance_deltas`/`_holder_snapshot_pair`,
+  ts + observed_at gated; missing when fewer than 5 of the top 10
+  have a prior-snapshot row — a minority partial sum would misread
+  as a flow), `holder_stall` (1.0 when holder-count growth
+  ≤ 0.5/hour while `top10_pct` rises across the two latest
+  `holder_metrics` rows), `effort_vs_result_depth_normalized`
+  ((V_recent/V_earlier) × (R_earlier/R_recent) over the last 12
+  prints, R = |Δprice| / mean quote depth per half; 1.0 neutral,
+  capped at 10.0).
+- **Votes landed, policy wiring deferred:**
+  `features/factory.py::distribution_votes` derives the three
+  layer-3 accelerate votes (`DistributionVotes.accelerates` at
+  ≥ 2 of 3; missing feature = neutral vote). The votes return no
+  exit action — they cannot fire anything alone. The
+  `ExitPolicy`/`ExitSnapshot` wiring (optional snapshot fields +
+  pace multiplier on an armed ladder) is NOT in this commit:
+  `trading/exit_policy.py` (Task 9) is not yet in the tree and is
+  owned by a concurrent work stream; the policy-side pinned test
+  (`test_accelerate_votes_pull_tranche_forward_only_when_armed`)
+  lands with Task 9's file, consuming this derivation.
+- **Tests:** `tests/test_distribution_features.py` — 14 passed
+  (top-10 sell → −500.0 exactly; accumulate → +250.0; churn
+  coverage → missing; single snapshot → missing; post-decision +
+  restated-row leak guard; distribution pattern EVR above the 1.5
+  vote threshold vs healthy pattern exactly 1.0; stall
+  active/inactive/missing; 2-of-3 vote rule; missing = neutral).
+  Step 5 set + neighbor sweep: 115 passed / 0 failed. Ruff check +
+  format clean; mypy clean (`features`). `tests/test_exit_policy.py`
+  does not exist yet (Task 9) — that part of the plan's Step 5
+  command runs when the file lands. `[verified 2026-11-28]`
+
+## MISSION REFACTOR TASK 15 — DEPTH-LEAD STUDY — 2026-11-28
+
+- **Study instrument landed:** `scripts/depth_lead_study.py` — per
+  Task 7 episode (a stored `executable_peak_gain_s10` label with
+  gain > 0, observed by the run's `as_of`), the episode rows are
+  rebuilt exactly as Task 7's wiring builds them (point-in-time
+  market rows as of the label's own generation time, the forward
+  slice inside `forecast_forward_hours`, the point-in-time depth
+  series, `aligned_harvest_rows`), and `episode_lead` measures the
+  quote-depth peak's lead over the executable-value peak at the
+  f=0.10 reference (notional = 0.10 × peak quote depth,
+  constant-product fill — `forecast.harvest` semantics; peak ties
+  break to the earliest row). `median_lead` is the median of
+  `lead_snapshots` across episodes. The runner writes
+  `reports/depth-lead-study-<YYYYMMDD>.json` + `.md` (per-episode
+  leads, median lead in snapshots and hours, share of episodes with
+  lead > 0, n episodes) and exits 0 iff median lead > 0 — the report
+  is written either way.
+- **Gate recorded for Task 9:** the payload's
+  `pacing_default_enabled` mirrors the verdict — Task 9's
+  `exit_pacing_enabled` may default True only on a recorded PASS
+  from this study; study not run or median lead ≤ 0 → default False
+  and tranches fall back to the ladder's fixed fractions (plan
+  Task 9 Step 5).
+- **Live run PENDING:** no copy of the live DB exists on this VM, so
+  no `reports/depth-lead-study-*` artifact is in this commit and the
+  pacing premise stands UNMEASURED on live data — neither confirmed
+  nor killed. Unit-tested on synthetic episodes only (depth-first
+  lead +3 snapshots, EV-first lead −5, simultaneous peaks 0, median
+  robust to a +40-snapshot outlier, no-usable-depth → None) plus
+  seeded-DB end-to-end runs of the runner (one-episode study →
+  median lead 3.0, exit 0; empty study → exit 1, report written).
+  Per Task 0's rule, Task 15 may not be declared done on synthetic
+  fixtures alone: the live run waits on the live DB (deployment /
+  coverage-gate step). `[verified 2026-11-28]`
+- **Superseded framing (2026-12-02, event-based redesign):** the study
+  above measures episodes as the forward slice inside
+  `forecast_forward_hours` (24h) — that is a measurement of 24h
+  episodes, not of events. Under the event-based criterion (event =
+  the rise and its confirmed peak, 45 minutes to 4–5 weeks, 1008h
+  censoring cap), the episode is the label's full event span, and any
+  median-lead verdict from the 24h slice does not transfer. The
+  study's rerun semantics are tracked in the redesign (audit §7);
+  `exit_pacing_enabled` stays False until an event-span study passes.
+
+## MISSION REFACTOR TASK 13 — SOCIAL-PRESENCE PRIOR — 2026-11-28
+
+- **Extraction landed:** `ingestion/normalizers.py::extract_profile_links`
+  now returns the frozen `ProfileLinks` dataclass (website, github,
+  telegram, x) — Telegram / X links in DexScreener profile payloads are
+  no longer dropped; `_ingest_dexscreener_profiles` passes the dataclass
+  through (the stored columns remain website/github only — no schema
+  change; the full payload already lands verbatim via
+  `store_raw_evidence`).
+- **Presence derivation landed:** `scoring/entry_rank.py::
+  social_presence_at_first_observation` — point-in-time flags from the
+  FIRST observation only. When a dexscreener profile evidencing the
+  asset exists at or before `first_seen_at`, the earliest such profile
+  decides all four flags (the stored `website_url` / `github_url`
+  columns are not point-in-time — `upsert_asset` fills them in on later
+  updates — so they never override first-observation evidence); the
+  stored URLs stand in only when no profile evidence exists.
+- **Prior landed:** `rank_entry_cohort(..., presence=...)` — a
+  candidate with Telegram or website presence gets its finished
+  rank_sum multiplied by `Settings.entry_social_prior_multiplier`
+  (1.25), applied after the rank-sum, before sorting; absent presence
+  data = no multiplier. Demoted state (multiplier == 1.0): presence
+  only breaks exact rank_sum ties.
+- **Falsification instrument landed, live run PENDING:**
+  `scripts/social_prior_falsification.py` builds the contingency table
+  over historical launches (Telegram-present at first observation ×
+  `forward_max_gain_pct >= 1.0`), writes
+  `reports/social-prior-falsification-<YYYYMMDD>.json` + `.md`, and
+  exits 0 iff lift >= 2.0 with n(telegram) >= 30. Unit-tested on seeded
+  fixtures only (pass case lift 4.0, equal-rates case lift 1.0 → exit
+  1, thin-Telegram-sample case → exit 1). **The live window-C run has
+  NOT been executed** — no copy of the live DB exists on this VM — so
+  the prior ships at the plan's 1.25, neither confirmed nor demoted;
+  the demotion rule fires only on a recorded live exit-1 verdict.
+  `[verified 2026-11-28]`
+
+## MISSION REFACTOR TASK 5 — ENTRY RANK COMPOSITE V1 + FALSIFICATION — 2026-11-28
+
+- **Feature landed:** `net_inflow_ratio` in `FEATURE_NAMES` — reserve
+  growth over `Settings.feature_net_inflow_lookback_hours` (1.0h),
+  computed by `FeatureFactory._net_inflow` from the point-in-time
+  liquidity rows: `reserve_quote` series primary, `reserve_usd` series
+  as fallback, missing when no prior print exists or the prior reserve
+  is non-positive.
+- **Composite landed:** `scoring/entry_rank.py` — `ENTRY_RANK_COMPONENTS`
+  = (`net_inflow_ratio`, `buy_sell_ratio`, `unique_buyers_estimate`,
+  `liquidity_depth`); `rank_entry_cohort` midrank-percentiles each
+  component within the cohort and sums (missing component = 0.0);
+  `wash_lite_adjust` damps `buy_sell_ratio` toward 1.0 by
+  `Settings.entry_wash_downweight` (0.5) and flags the row when
+  `volume_acceleration / max(unique_buyers_estimate, 1.0)` exceeds
+  `Settings.entry_wash_volume_per_buyer` (20.0).
+- **Falsification instrument landed, live run PENDING:**
+  `scripts/falsify_entry_rank.py` replays the last 14 fully-observed
+  days (window C), ranks each day cohort composite vs volume-only, and
+  exits 0 iff mean precision@top-20/day for MFE >= 2x within 6h is
+  >= 1.5x the volume ranking's; the report (JSON + MD, with a
+  Benjamini–Hochberg screening table across the four components) is
+  written either way. Unit-tested on synthetic fixtures only: pass case
+  lift 2.0 (composite 0.6 vs volume 0.3), kill-bar-fail case lift 1.0,
+  and an end-to-end seeded-DB run proving the report is written on
+  failure. **The live falsification run has NOT been executed** — per
+  Task 0's rule, Task 5 may not be declared done on synthetic fixtures
+  alone: the live run waits on the snapshot-coverage gate (fixed-cadence
+  collection still accruing on the live host). `[verified 2026-11-28]`
+
+## MISSION REFACTOR TASK 0 — SNAPSHOT-COVERAGE PRECONDITION — 2026-11-28
+
+- **Measurement landed:** `ingestion/coverage.py::snapshot_coverage` judges
+  forward-window density per decision point with the label rule itself
+  (`forward_evidence_sufficient`: ≥⌈24h/6h⌉ = 4 snapshots in the 24h after a
+  decision, one in the final quartile, counting only snapshots observed by
+  `as_of`); `scripts/snapshot_coverage_report.py` writes
+  `reports/snapshot-coverage-<YYYYMMDD>.json` + `.md` and exits 0 iff
+  `pass_share >= Settings.snapshot_coverage_min_pass_share` (0.80).
+- **Cadence fix landed:** `IngestionService._snapshot_decision_assets` runs
+  every scan cycle after forecast + scoring: every asset with a forecast or
+  score inside the last `forecast_forward_hours` whose latest DexScreener
+  snapshot predates the current hour bucket is re-fetched through the
+  existing pair path (`_store_dexscreener_pair` →
+  `insert_market_snapshot_once`), stalest first, per-asset commits.
+- **Baseline (live DB): PENDING.** No copy of the live `serpent.db` exists on
+  this VM, so the live baseline could not be measured here. The 2026-11-28
+  live probe stands as the pre-fix picture: `market_snapshots` 26,562 rows /
+  7,849 assets over 5 days (~3.4 points per asset); 99.1% of forecasted
+  assets unevaluable for forward gains. Gate artifact from the end-to-end
+  smoke run against the seeded fixture DB (as_of 2026-05-03):
+  `reports/snapshot-coverage-20260503.json` — 2 assets measured, 0 meeting
+  density, pass_share 0.0, exit 1 (the fixture fleet has no forward-window
+  snapshots; the number is the fixture's, not the live fleet's).
+- **Live gate:** per plan Task 0 Step 4, `snapshot_coverage_report.py` must
+  run against the live DB after one full day of fixed-cadence collection;
+  until it passes there, Tasks 2/4/5/7 report expected evaluable-n and may
+  not be declared done on synthetic fixtures alone. `[verified 2026-11-28]`
+- **Superseded framing (2026-12-02, event-based redesign):** the density
+  rule and cadence fix above are stated in their 24h-window form
+  (≥⌈24h/6h⌉ snapshots in the 24h after a decision; re-fetch assets
+  with a forecast/score inside the last `forecast_forward_hours`).
+  Under the event-based criterion, evidence sufficiency is judged over
+  an *open event* — density around the event up to its resolution or
+  the 1008h censoring cap — and the snapshot stage tracks assets whose
+  events are still open, for up to the cap. The 24h forms remain the
+  live behavior until the redesign's label/coverage changes land;
+  they are not the criterion.
+
+## THREE-SOURCE RECONCILIATION — 2026-11-28
+
+- **Reconciled into `main`:** GitHub tip `1afc6c7` (Nov 21 CI repairs +
+  Ticket 1 steps 1–3) + the codypc live host's uncommitted **v3 relabel /
+  features-retention wave** (recovered from
+  `/media/cody/Data/DOCUMENTS_PROJECT_FILES/Hype-Coin-Predictive-Engine-main`,
+  tip `569c75e` + working tree; sha256-verified transfer; `serpent.db.*`
+  artifacts excluded) + the local tree's uncommitted **Ticket 1 step 4**.
+  The local tree's four committed CI-fix commits were patch-identical to
+  remote and were dropped, not duplicated. Full account:
+  `docs/updates-2026-11-28.md` `[verified 2026-11-28]`.
+- **Ticket 1 steps 4–6 landed:** step 4 (M2) forecast inference cycle +
+  ML band floor; step 5 (M3) evidence-density label censoring
+  (`forward_evidence_sufficient`: ≥⌈window/6h⌉ snapshots incl. one in the
+  final quartile, else `collapse=0` is censored; `collapse=1` never gated);
+  step 6 (M5) GREEN scores now record `risk_outcomes`. Step 5/6 tests
+  existed before their implementations; both now pass (12 tests), with two
+  reconciliations in `risk_engine/outcomes.py` (no-snapshot rows are
+  recorded rather than freshness-skipped; re-recording a still-unevaluated
+  outcome corrects its band instead of being dropped).
+- **v3 wave:** `relabel_outcomes_v3.py` / `v3_bounded` is the calibration
+  reference set; forward-validation scripts (rank-sum, pair-age);
+  features retention (`ops/features_retention.py`, migration **0043**,
+  systemd service+timer, `tests/test_features_retention.py`).
+- **Migrations now run to 0043.** 0038–0042 (trading timestamps, feature
+  evidence-time, ledger native price, `/data/confidence` covering index,
+  `scores.ensemble_weights`) were already on `main` but undocumented in
+  prose until this entry and `docs/updates-2026-11-28.md`.
+- **Ticket 1 remains OPEN:** `scores_validated` is still `false`; steps 1–6
+  remove false-GREEN mechanisms, they do not by themselves prove a live
+  edge. Rank-sum forward validation on fresh data is the next gate.
+- **Live host NOT yet updated:** codypc still runs its pre-merge tree;
+  updating it (stop service → pull → migrate 0043 → restart) is a separate
+  deliberate step, not part of this push.
+- **Verification `[verified 2026-11-28]`:** full suite on the merged tree
+  **1,428 passed / 17 skipped / 0 failed** (1,445 collected); ruff lint +
+  format clean (410 files — the codypc wave's 38 lint errors were fixed
+  mechanically, no behavior change, affected suites re-run green); mypy
+  clean (200 source files).
+
 ## BRANCH RECONCILIATION + FINAL VERIFICATION — 2026-11-17
 
 - **Reconciled into `main`:** the reviewed `fix/review-v3` branch (`3665e0f`,
@@ -1447,3 +2653,811 @@ the new ingestion timestamp fix does not rewrite that history.
 - **Fix (uncommitted):** `ops/score_drift.py` now reproduces the engine write pipeline (`EngineScore`, `forecast_masked`, `engine_score`: mask + `compute_scores` + ensemble blend); `scripts/rescore.py` writes the same blended values so a rescue clears the probe (fusion_boost=0 — decision-time fusion not recoverable from stored data). Verified on the scratch DB: probe ok D=0.000 before and after a full rescore write (147,125 updated, 0 errors). Tests: 46 passed (drift + rescore-compare), 59 passed (parity/lake/rescore-env/validation-surface).
 - **Live drift stays red until the engine restarts** with the new code (running engine MainPID 2171432 predates the fix; no restart done here). After restart the next probe should read ok.
 - **parity red (38 mismatches, 2026-11-21 00:16 UTC, decision 2026-11-16T23:00) is a real lake-vs-SQL divergence, not the rescore (it never touches features) and not migration 0039 (run predates it).** Root cause: the lake's first-wins dedupe picks an earlier observation of an hourly bucket than SQL's snapshot (e.g. asset 1303, 07:00/src2: lake obs 07:20:14 vs SQL 07:20:44 — the pair was created in SQL at 07:20:44, so SQL's snapshot is a later observation). **No lake rebuild** — the lake data is complete; the fix is the reconstruction's row selection in `features/lake.py` (owner decision; not implemented). Alternative: parity SQL side reads stored `Feature` rows (methodology change, needs sign-off). Report: reports/drift-parity-rebaseline-20261120.md.
+
+## TRACK B — CENSORING-HONEST TRAINING (2026-12-03, Dither-ordered "BOTH")
+
+# Track B — Censoring-Honest Training: Design + Ruling
+
+Branch: `fix/trackb-censoring` (worktree `~/workspace/event-worktrees/trackb-censoring`, off main `bd86e56`).
+
+## Problem
+
+Live v2 training was single-class: a completed NO-event required a fully
+observed 1008h cap span, snapshot history begins 2026-11-30, so the live
+pool was 5,539 completed events and 0 completed no-events, and
+`EventForecastEngine` returned `insufficient_data /
+single_class_event_target`, writing zero v2 forecasts.
+
+## Designs evaluated
+
+### (i) Tiered-span negatives — CHOSEN
+
+A censored point observed for span S with no event mints a negative
+denominated at the largest span tier <= S, from the ladder
+`(24, 72, 168, 336, 672, 1008)` hours. Training then denominates at a
+single horizon H: the largest tier (cap first) at which the pooled,
+re-denominated sample set clears `forecast_event_min_samples`, survives
+the chronological purge split, and carries both classes on the train
+side. Every sample is re-denominated at H by its own facts:
+
+- denominated negative: 0 at any horizon <= its tier, ineligible above;
+- completed no-event: 0 at every horizon <= cap;
+- completed event: 1 iff `hours_to_peak <= H`, else 0 — an event that
+  peaked at 500h genuinely had not occurred at 72h, so it is a true
+  negative at 72h, not a discarded positive;
+- an event with no peak time denominates only at the cap.
+
+Forecast rows are stamped with H as their denomination
+(`event_cap_hours` column + `details.training_horizon_hours` /
+`denomination_hours`; `details.cap_hours` still records the 1008h
+censoring cap), so a 72h-trained `p_event` can never be read as a
+1008h probability. When cap-complete data exists, H = 1008 and
+behaviour, denomination, and stored values are exactly the
+pre-Track-B ones.
+
+### (ii) Per-sample horizon targets — REJECTED
+
+Each sample keeps its own horizon and the classifier learns
+"p(event within its own horizon)" (or a time-to-event head). Fatal
+flaw: the binary target becomes a mixture of different quantities —
+p(within 24h), p(within 72h), p(within 1008h) are not the same
+probability — so the fitted value is denominated at nothing, violating
+the S19 denomination contract the rest of the tree reads by. Adding
+the horizon as a feature does not rescue it: at prediction time the
+model must be queried at the cap (1008h), a horizon at which the
+training set contains (today) zero negatives, so the cap-denominated
+output is pure extrapolation outside the negative class's support,
+and the horizon feature is itself confounded with point age and
+censoring cause (leakage-shaped). A proper time-to-event /
+discrete-hazard head (S07/S08 machinery) is the honest version of
+this design, but it replaces the classifier + isotonic calibration +
+`p_event` consumer contract wholesale — out of proportion to the
+blocker, and it changes what every S19 consumer reads. Tiered
+denomination keeps one homogeneous, named denomination per training
+run, which is exactly what the existing contract can carry.
+
+## Honesty rules (load-bearing)
+
+- Span source: the label generator now writes
+  `event_observed_span_hours` for censored points — hours from the
+  decision point to the LAST forward print actually observed (0 when
+  none). The forecaster mints only from that row. Fallback for
+  pre-Track-B live rows (no span row): `censored_cap_not_reached`
+  only, using the censored row's `observed_at` minus the point time —
+  that cause certifies prints reached the generation hour, so the
+  span is derivable; `censored_history_ended` without a span row
+  mints nothing (its last print time is genuinely unknown).
+- Only causes `censored_cap_not_reached` and `censored_history_ended`
+  may mint: both certify the observed span passed the evidence-density
+  judgement and no qualifying rise was seen. `censored_thin_evidence`
+  (density failed — an event could hide in the gaps) and
+  `censored_unconfirmed_peak` (a qualifying rise WAS seen) never mint,
+  at any span.
+- A span below the smallest tier (24h) mints nothing: a 2h-observed
+  point stays censored. A 72h-observed point denominates at 72h,
+  never at 168h or the cap.
+- A denominated negative's purge resolution time is its observed
+  span, not the cap.
+- Denominated negatives carry no `event_forward_max_drawdown_pct`
+  (the generator never wrote one for censored points), so they do not
+  vote on the collapse-within-cap target — that sub-model still
+  trains on completed points only. Compromise, recorded: until
+  cap-complete data exists, `p_collapse_event` on tier-trained rows
+  is fitted from completed points while `p_event` is fitted from the
+  denominated pool; both are stamped at the training horizon.
+- Positives are unchanged as labelled; the v1 (24h) layer is
+  untouched (no v1 code, labels, or rows modified).
+
+## Label contract change
+
+Censored points now carry three rows instead of two:
+`event_censored`, `event_censoring_cause`, and the new
+`event_observed_span_hours`. The span row makes no outcome claim, so
+the censored-only contract (no completed-state label, above all no
+`event_occurred="0"`) is unchanged in substance;
+`tests/test_event_censoring_edges.py::_assert_censored_only` was
+updated to the three-row set with the reason recorded in the test.
+On completion the span row is deleted with the other censored rows.
+
+## Census
+
+`EventAssembly` gains `denominated_negatives`: minted points are IN
+`samples` and NOT in `censored`, so the S10 accounting identity
+(samples + censored + resolved_missing_labels +
+completed_missing_features = bookkept points) is preserved. A point
+that would mint but has no usable features stays in the censored
+census. `run()` returns `training_horizon_hours` and
+`training_denominated_negatives` on success, and metrics gain
+`event.training_horizon_hours` / `event.denominated_negatives`.
+`single_class_event_target` is still returned when NO tier yields a
+two-class train set — the refusal is preserved, it is just no longer
+triggered by span-short live data.
+
+## Verification
+
+- New suite `tests/test_event_censoring_training.py`: 8 tests covering
+  (a) 72h mint at tier 72, (b) 2h no-mint, thin/unconfirmed no-mint,
+  span fallback rules, (c) training on positives + denominated
+  negatives (status ok, horizon 72, v2 rows stamped at 72h), (d)
+  positives unchanged + re-denomination by peak time, (e) no v1 rows
+  written.
+- Targeted + label-family suites pass; forecast blast radius
+  (-k "event or forecast or hazard or staleness or label", ~420
+  tests): 1 failure, proven pre-existing and unrelated —
+  `test_leakage_audit.py::test_forecast_status_uses_trainable_
+  feature_aligned_label_pairs` fails identically when
+  `tests/test_forecast.py` runs before it in ANY subset (that file
+  mutates the shared cached `Settings.forecast_min_samples` to 5;
+  the full-suite order masks it). It passes alone, with Track B's
+  file, and in the full gate.
+- **Full `make gate` GREEN** on the committed branch (log
+  `~/workspace/event-build/track-b-gate.log`): ruff check, ruff
+  format --check, typecheck, broken imports, declared deps, lock
+  sync, and pytest all PASS (pytest reached 100% under `-x`, so zero
+  failures; coverage 82.38% vs 75.7% required).
+
+## Out of scope, untouched
+
+The three pending amendments (F1–F6 validation gate wiring, global
+research-priority reframe, gain-relative peak confirmation) were not
+touched.
+
+## TRACK A STREAM 3 — HISTORY-IMPORT TOOLING (2026-12-03, local build only)
+
+- **Deliverable:** `scripts/import_snapshot_history.py` +
+  `tests/test_import_history.py` (4 tests, green; ruff check +
+  format clean). NOT run against the VPS or codypc — the execution
+  owner runs the real import, serialized, with this tooling.
+- **Import set = the event labeler's exact read path**
+  (`generate_event_labels` in forecast/labels.py +
+  `point_in_time_market_rows` in backtest/runner.py): `features`
+  (decision points — without them imported snapshots are inert),
+  `market_snapshots` (entry + forward path), and the reference
+  chain they join through: `pairs`, `venues`, `assets`, `pools`,
+  `chains`, `sources`. `labels` are NOT imported (labeler OUTPUT;
+  stale `event_complete` rows would suppress recomputation) and
+  neither are `liquidity_snapshots` / `holders` (not read by the
+  event labeler).
+- **Semantics:** insert-missing-only on each table's own declared
+  unique constraint, FKs resolved through parent natural keys
+  (source/target surrogate ids never need to agree): chains
+  (slug); sources (name); venues (name, chain); assets (chain,
+  address); pools (chain, address); pairs (venue, base_asset,
+  quote_asset, pool); features (asset, decision_ts, feature_name);
+  market_snapshots (pair, ts, source). Existing keys are skipped,
+  never updated/deleted; skips classified identical vs conflicting
+  (target wins, difference reported). Datetime key components
+  compare as parsed instants; carried values copy byte-identically.
+  `market_snapshots.raw_evidence_id` is nulled on insert (evidence
+  lake not imported; labeler never reads the pointer) and counted
+  as `evidence_refs_nulled`. Schema-tolerant (column intersection;
+  aborts rather than fabricate a NOT NULL value). One transaction;
+  `--dry-run` rolls back; `--report-json` for the machine-readable
+  report. The tool takes no backup — operator discipline owns that.
+- **Proof (scratch fixtures, source/target with overlapping rows
+  and disjoint surrogate ids):** run 1 inserts exactly the missing
+  rows (chains 1, sources 1, venues 1, assets 1, pools 1, pairs 2,
+  features 2, snapshots 11; skips split identical/conflicting as
+  designed, incl. a renamed asset, a repriced snapshot, and a
+  revalued feature — all kept at target values); per-row sha256 of
+  every in-scope table proves zero pre-existing rows changed;
+  run 2 inserts 0 everywhere. End-to-end: after the merge, the real
+  `generate_event_labels` resolves the imported October decision
+  point to a completed event (peak gain 1.200000 at +4h) that had
+  no labels pre-merge.
+
+## TRACK B — LIVE VERDICT (2026-12-03, closing owner)
+
+- **Merged + live on the VPS:** HEAD `b344cf2`, the six live-fix
+  modifications preserved in the working tree, `serpent.service`
+  active since 2026-12-03 23:06:21 UTC on the Track B code,
+  NRestarts 0, cycling normally.
+- **The full pass COMPLETED** (pid 437468, `/tmp/vps_generate.py`,
+  log `/tmp/trackb_pass.log` on the VPS): run status `ok`, event
+  model saved 23:02:50 UTC
+  (`forecast_gbm-hist-v2-event_20261203_230250.pkl`, deployed by
+  its comparison gate). **The event forecaster trained for the
+  first time** — the single-class refusal is gone:
+  `event_forecast.status = ok`, samples 41,171 (= 7,114 completed
+  points + 34,057 denominated negatives), positives at the chosen
+  denomination 6,538 (576 completed events peaking after 24h
+  correctly re-denominate as negatives at 24h — the arithmetic
+  closes exactly), `training_horizon_hours = 24.0` (the largest
+  tier clearing min-samples + purge-split + two-class bars on
+  ~3.5 days of live history), `training_denominated_negatives =
+  34,057`, `resolved_missing_labels 0`,
+  `completed_missing_features 0`.
+- **v2 forecasts LIVE:** 10,463 rows / 10,463 assets under
+  `gbm-hist-v2-event`, written 23:01:26–23:02:50 UTC, details
+  stamped `training_horizon_hours 24.0` /
+  `denomination_hours 24.0` / `event_cap_hours 24.0` with
+  `cap_hours 1008` — a 24h-denominated `p_event`, never readable
+  as a cap probability. Sampled `p_event` values are sane
+  (0.29–0.33).
+- **Label census post-pass (DB, SELECT-only):** completed points
+  7,114 (the Dec-2 set 5,539 + 1,575 newly completed), ALL
+  events; completed NO-events (cap-complete) still 0 — expected
+  on live data alone until ~2027-01-11, and the reason Track A
+  exists. Censored 252,482, each with a cause (history_ended
+  113,007 / cap_not_reached 96,600 / thin_evidence 32,113 /
+  unconfirmed_peak 10,762) and an `event_observed_span_hours`
+  row (252,482 — the three-row censored contract is live);
+  span bands: <24h 203,610 / 24–72h 48,872 / ≥72h 0. Labels
+  total 2,436,782.
+- **Training-time metrics (NOT validation verdicts):**
+  test-slice precision_at_10 1.0, hours_to_peak MAE 1.59h.
+- **FLAGGED DEFECT — recorded, NOT fixed in this stage:**
+  the `expected_peak_gain_pct` regressor output is
+  broken-scale. Stored v2 rows carry
+  `expected_peak_gain_pct ≈ 3.28e+26` and the run's
+  `peak_gain_mae` is 2.35e+40: the gain regressor is fit on
+  the raw, heavy-tailed peak-gain scale and extrapolates
+  without bound. The `p_event` classifier and the
+  hours-to-peak regressor are sane; the gain term feeding
+  `research_priority_event` on v2 rows is NOT trustworthy at
+  face value until this is fixed (a log-scale gain target is
+  the obvious direction — the priority lead term already
+  works in log space). Needs its own ruling/fix cycle; no
+  threshold was tuned here to mask it.
+
+## TRACK A — EXECUTION (2026-12-03, closing owner)
+
+- **Source verified DEEP:** the F: original's import set —
+  features 162,568,536 rows; market_snapshots 53,247 rows
+  spanning **2026-05-01 10:00 → 2026-11-28 20:00** across
+  22,139 pairs; assets 24,831; pools 22,080; venues 59;
+  sources 30; chains 3. Decision points through roughly
+  mid-October 2026 have fully contained 1008h forward spans
+  inside the recorded history, so cap-complete no-events
+  become mintable the moment the import lands.
+- **Extractor v3 in flight:** `C:\data-pour\extract_f3.py`
+  (pid 27052, launched 2026-12-03 23:56 UTC) — extent-mapped
+  READ-ONLY reads of the F: original (the census-proven
+  path; the inode stream misresolves this file), writing
+  SPLIT stagings: features rowid ≤ 81,000,000 →
+  `C:\serpent-backfill\staging\serpent-staging-a.db`, above
+  → `I:\serpent-backfill\staging\serpent-staging-b.db`;
+  every other table in full to both, so each staging is
+  independently importable. Phase 3 verifies BOTH stagings
+  with ordinary-SQLite `integrity_check` + count
+  reconciliation against the walk counts before anything
+  ships; a staging that fails integrity does not ship.
+  Log: `C:\data-pour\extract_f3.log`.
+
+## TRACK A — FINISHER DIAGNOSIS: MERGE A FOUND MID-FLIGHT, SEQUENCE STOPPED (2026-12-04)
+
+- **Service failure explained:** `serpent.service` FAILED
+  2026-12-04 16:41:49 UTC, exit 130 after
+  `engine_shutdown_hard_timeout` during the planned stop for
+  Merge A (33m35s runtime; graceful shutdown exceeded the 30s
+  hard timeout). Not a code crash; the service is down because
+  the merge needs it down.
+- **Merge A is MID-FLIGHT on the VPS** (found by the finisher,
+  contradicting the handoff assumption that no worker was
+  running): pid 463305, started 2026-12-04 16:42:00 UTC,
+  ~7.5h CPU at ~100%, RSS 370–618 MB, still running at
+  2026-12-05 00:13 UTC with the WAL actively growing
+  (5,082,246,632 B); no `merge-report-a.json` yet. Command:
+  the patched streaming tool, `--batch-size 20000`, source
+  `/opt/serpent/data/import-staging/serpent-staging-a.db`
+  (9,718,747,136 B; sha256
+  `d4ad377a1d55f1a1ba6242b14dc4188c1c73cb32c45c00f79ebf366cbbf1245d`).
+  **Tool identity proven:** the on-VPS tool and the local
+  worktree tool are byte-identical (sha256
+  `e094f0143eba540cc7b15bfe8f7fe75c5100850f570efdd166c9660e3a1f6b48`),
+  and the local tool's full test set re-ran green under the
+  finisher (7/7: 4 original + 3 streaming). Pre-merge target
+  counts (post-OOM-rollback snapshot, 16:08 UTC): features
+  17,660,294 / market_snapshots 407,833 / pairs 30,172 /
+  assets 13,735 / labels 2,508,513 — the live DB is untouched
+  by the in-flight transaction until it commits.
+- **STOP taken per the finisher brief's step-1 contingency**
+  (a process is mid-merge → do not restart the service;
+  report instead). The merge was NOT killed, restarted, or
+  interfered with; backups were NOT touched. Remaining
+  sequence for whoever resumes: watch pid 463305 to
+  completion → read merge-report-a.json → accounting identity
+  (inserted + identical + conflicting = staging-A source
+  counts: features 56,273,995 / snapshots 53,247 / pairs
+  22,139 / assets 24,831 / pools 22,080 / venues 59 /
+  sources 30 / chains 3) → full integrity_check → delete the
+  VPS staging file → restart service, verify cycling.
+- **Staging B is COMPLETE and verified on codypc**
+  (`I:\serpent-backfill\staging\`, identity guard passed):
+  12 shard DBs `staging-b-shard00..11.db` (~1.5 GB each,
+  Dec 4 02:51–02:53) + `manifest-b.json` — features
+  106,294,541 expected == 106,294,541 in shards, sum_ok,
+  all_shards_ok, max_rowid 187,294,541; every shard carries
+  the full reference set (chains 3 / sources 30 / venues 59 /
+  assets 24,831 / pools 22,080 / pairs 22,139 /
+  market_snapshots 53,247) with ref_counts_ok and
+  integrity_check "ok". Merge B = ship + merge each shard
+  under the same discipline (insert-missing-only composes;
+  later shards skip the reference rows as identical).
+  Staging A's codypc-side copy is absent from
+  `C:\serpent-backfill\staging` (parent probe) and from the
+  I: artifact dir; the operative copy is the one on the VPS.
+- **Disk watch for the resume:** VPS 22 GB free with a 5 GB
+  WAL that will fold into the DB at commit; B's shards total
+  ~18.4 GB — ship them in subsets, never all at once.
+
+## HISTORY IMPORT CAMPAIGN — FINISHER RECORD (2026-12-06/07)
+
+- **Dither's ruling (2026-12-06 ~15:33 PST):** delete ALL backups
+  on the VPS and the machinery that creates them, then upload the
+  codypc-merged DB and bring the engine up on it.
+- **Backups deleted (VPS, 2026-12-06 ~23:34 UTC), enumerated:**
+  /opt/serpent/data/backups/serpent-backup-20261203T022255Z
+  (6,483,935,466 B incl. archive.tar.gz 234 B),
+  serpent-backup-20261203T205037Z (9,373,876,224 B),
+  serpent-backup-20261204T103106Z (9,521,672,192 B incl. 0 B wal +
+  32,768 B shm); /opt/serpent/backups/ nightly pile:
+  serpent-20261201-first.db (539,746,304 B) + -shm (32,768 B) +
+  -wal (0 B), serpent-20261202.db (2,483,621,888 B),
+  serpent-20261203.db (6,626,324,480 B), serpent-20261204.db
+  (9,453,445,120 B), serpent-20261205.db (9,547,948,032 B),
+  serpent-20261206.db (9,547,948,032 B),
+  serpent-backup-2026-12-01.db (75,153,408 B), backup.log (380 B).
+  Total ≈ 63.65 GB. Free space after: 82,899,992,576 B.
+- **Machinery deleted:** serpent's crontab (its only entry was
+  `30 3 * * * /opt/serpent/.venv/bin/python /opt/serpent/backup_db.py`)
+  removed whole, and /opt/serpent/backup_db.py deleted (dedicated
+  nightly script; no other references). Verified: no serpent
+  crontab remains, no systemd timer covers these backups, root has
+  no crontab, ubuntu's crontab holds only the unrelated
+  Monetarium beacon. LEFT IN PLACE, reported: /home/ubuntu/
+  backup_vps.py — a manual one-shot serpent-DB backup helper
+  (takes a destination argument; not scheduled machinery), kept
+  under the brief's ambiguity caution.
+- **Upload:** codypc C:\serpent-bench\campaign-target.db
+  re-hashed on codypc (ec670029…3d712 ✓), scp direct to the VPS
+  (bench key, SCP_EXIT 0, ~2.5 h at ~6 MB/s), size
+  54,885,781,504 B exact; VPS-side sha256 ==
+  ec6700293453595d3321314565a61dbce0500a5e8c4a6a9e5e2b6050c2a3d712
+  ✓; moved to /opt/serpent/data/serpent-campaign.db, chowned
+  serpent:serpent; PRAGMA integrity_check (read-only, as serpent)
+  returned **ok** before the swap (~3.5 h on the VPS disk).
+- **Swap (2026-12-07 ~05:41 UTC):** service confirmed stopped;
+  serpent.db → serpent.db.pre-campaign-20261205; campaign file →
+  serpent.db; service started, active, NRestarts 0. Pre-swap
+  census on the merged DB verified exact: features 180,228,830,
+  market_snapshots 461,316 (+129 live), labels by type incl.
+  event_censored 252,482 with causes cap_not_reached 96,600 /
+  history_ended 113,007 / thin_evidence 32,113 /
+  unconfirmed_peak 10,762; event_complete 7,114; forecasts
+  gbm-hist-v1 232,070, gbm-hist-v2-event 10,463 (all stamped
+  event_cap_hours 24.0).
+- **LIVE VERIFICATION FAILED — SWAPPED BACK (2026-12-07
+  ~06:43 UTC), per the brief's step-4 contingency.** On the
+  merged DB the engine booted and crawlers fetched, but DB
+  writes stalled from ~05:44 UTC: market_snapshots froze at
+  +129 (max observed 05:42:33), zero new labels, zero new
+  forecasts, features count frozen, while ONE write transaction
+  (the service process itself was the only holder) grew the WAL
+  21 MB → 166 MB at ~90% CPU and the write queue starved
+  (write_queue_heartbeat_failed "database is locked" every
+  minute; exec_p99 20.7 s; last successful write_queue health
+  row 06:00:59). ~62 minutes of this with no landing write in
+  any user table = the service cannot run on the merged DB as
+  it stands on this box. Root cause NOT established: candidates
+  are a scale-pathological first forecast/label pass over 180M
+  feature rows under the 2 MB default page cache on the slow
+  VPS disk, or a long-transaction discipline in the cycle that
+  only bites at this scale. The merged DB itself is NOT corrupt
+  (hash + integrity + census all verified).
+- **Swap-back verified:** merged file preserved at
+  /opt/serpent/serpent.db.campaign-merged-20261207
+  (54,904,688,640 B, incl. its ~19 MB of post-boot writes) and
+  on codypc (pristine, C:\serpent-bench\campaign-target.db);
+  pristine DB restored as serpent.db (sha 88fc2bb8…5081 line);
+  service active, NRestarts 0; write_queue rows landing again
+  (06:47:30 vs frozen 06:00:59); features 17,660,294; the
+  forecast_labels pass on the restored DB completed its compute
+  at 07:22 UTC ({ignition 7969, collapse 1480, harvest 149059,
+  exit_window 73653, …} labels) though its health-row write was
+  itself lock-delayed. The pre-campaign fallback was therefore
+  NOT deleted (step 5 void) — it is the live database again.
+  Occasional "database is locked" warnings also occur on the
+  restored DB under first-cycle load (exec_p99 2.3 s vs the
+  merged run's 20.7 s); market_snapshots observed_at had not
+  advanced past 06:42:15 by 07:36 UTC on either DB, while the
+  write queue stayed live on the restored DB (rows landing at
+  06:47 and 07:36) — flagged for the parent, not diagnosed
+  here. NOTE: the parent's own probe (2026-12-06 23:18 PST)
+  found the service active on the old DB and asked whether
+  that was deliberate: yes — the swap-back + restart was the
+  brief's step-4 failure contingency, executed at ~06:43 UTC;
+  the service had been confirmed stopped immediately before
+  BOTH swaps (05:41 and 06:43 UTC).
+- **Disk at record time:** 27,704,590,336 B free (74% used);
+  the merged DB occupies 54.9 GB on the VPS awaiting a ruling.
+- **Published:** this record + the import tool, its tests, and
+  the campaign loader/orchestrator are commit 94b827d on main
+  (pushed from event/integration; remote tip verified by
+  git ls-remote AND a fresh clone, both 94b827d).
+
+## Amendments branch — falsification gates + gain-relative confirmation (2026-12-07)
+
+Branch `amendments/falsification-gates-gain-relative` off main tip
+7d55471, built in the dedicated worktree `~/workspace/hype-coin-amendments`
+(the merge worktree was dirty with live fixes; the event worktree's HEAD
+was main tip). Implements Dither's 2026-12-07 "all recommended" rulings
+(1) and (3). Ruling (2) — NO global log-scale reframe — changed nothing,
+per the ruling. NOT deployed, NOT merged: the parent sequences merge +
+deploy after the transaction-scoping fix lands. NOTHING on the VPS was
+touched.
+
+### (1) S16 F1–F6 falsification bars wired as status gates
+
+The S16 library (`validation/event_cells.py::grade_event_model`) was
+complete and tested but called by nothing in production. Wiring, at the
+smallest seams the module's own design offered:
+
+- `validation/harness.py` — three new loaders + a grading block in
+  `run_harness` placed immediately after the existing report-only
+  `event_forecast` block (which is unchanged and stays available):
+  - `load_event_entry_rows` builds `EventEntryRow`s for every persisted
+    v2 forecast point. Resolution states come from the S15 state machine
+    (`load_event_resolutions` — the grading authority per spec §2.1; its
+    peak confirmation is the label set's criterion), with the event
+    label set supplying states only for points the S15 universe (points
+    carrying a `forward_max_gain_pct` label) does not cover.
+    `research_priority` from the forecast's persisted details;
+    `volume_rank_value` = the point's `volume_acceleration` feature (the
+    F2 comparator, the same series `scripts/falsify_entry_rank.py` ranks
+    by); `phase_at_score` from the risk outcome at the same ts.
+    `leakage_excluded` is always False — a stated limitation in the
+    loader docstring: §1.4's exclusion is enforced at the engine's
+    per-sample training purge; per-forecast training manifests are not
+    persisted, so a grading loader cannot reconstruct them. Nothing is
+    silently dropped; denominators are the full eval tail.
+  - `load_event_paired_v1_rows` builds the §6.3 paired comparison: the
+    same decision points with the Score's `research_priority` (v1's live
+    ranking) swapped in, resolution/actuals identical by construction.
+  - `load_event_exit_rows` builds §4 episodes for resolved-event points
+    with the ExitRow replay machinery and cost basis (ReplayEntry entry
+    convention — first print after the decision, `simulate_buy`
+    impact-adjusted; `harvest_path` executable peak at the 0.10
+    reference fraction; `_entry_qty`/`_sell_proceeds`/`_gain`/
+    `_ladder_gain` from `trading/exit_policy`). The policy under test is
+    §4.1's predicted-peak exit (first print at/after
+    decision + expected_hours_to_peak), NOT the v1 ExitPolicy.
+    `hold_gain_pct` = net gain selling at the post-peak trough print;
+    None (exit-censored, §4 preamble) when no print follows the peak.
+    Points with no executable peak earn no episode — absence, never a
+    fabricated zero, mirroring `replay_exit_rows`.
+  - `run_harness` splits the grading rows by the SAME eval-tail cutoff
+    as every other block, calls `grade_event_model`, appends the
+    `entry_event`/`exit_event` cells, and stamps the report.
+- `validation/report.py` — `ValidationReport` gains `falsification`
+  (one dict per bar: status, deciding values + CIs, denominator,
+  shortfall), `event_entry_validated`, `event_exit_validated`,
+  `event_better_than_v1_baseline`, `event_declaration_note`,
+  `event_entry_summary`, `event_exit_summary` — all emitted in
+  `to_json()` (spec §8 report shape).
+- `validation/status.py` — new `event_validation_status()` reads the
+  newest report's falsification block into the gate states:
+  `falsified` (any bar failed → reason names the bars + deciding
+  values), `validated` (no failure + the §6.2 declaration holds),
+  `not_yet_falsifiable` (no failure; reason carries each pending bar's
+  numeric shortfall), `unreported` (no report / unreadable / a pre-gate
+  report with no falsification block — explicitly NOT a pass).
+  `mission_validation_status()` merges it BESIDE the 24h entry/exit
+  keys (spec §6.2: never instead of them), so the API surfaces it
+  verbatim with no route changes.
+- `forecast/event_engine.py` — the run's publishing path consults the
+  gate via `_falsification_gate()` (lazy import of
+  `validation.status`, broad-guarded: a reporting failure degrades the
+  gate to unread, never breaks a run). On `falsified`: the run dict's
+  status is `"falsified"` (not `"ok"`), the falsification rows ride in
+  the result, and `record_health` goes red naming the failed bars.
+  Forecasts are still written — they are data the next validation run
+  grades; the gate governs the model's reported status, not the data
+  pipeline. Any other gate state leaves the status untouched and is
+  echoed under the result's `"validation"` key, so the gate is never
+  silent. The insufficient-data paths are unchanged (they publish
+  nothing).
+
+Denominator rules are the spec's, enforced inside `grade_event_model`
+itself and now exercised end-to-end: report floor n≥30 (cells),
+verdict floor n≥100 (bars), censored share >50% of a block forces
+every verdict in it to insufficient_data / not-yet (the bars'
+`blocked` path) — a bar can only FAIL at or above its floor with the
+censoring guard clear.
+
+### (3) Gain-relative peak confirmation (event layer only)
+
+`forecast/labels.py::event_peak_confirmed` now takes the decision
+point's `entry_price` (its sole production caller,
+`generate_event_labels`, already had it) and measures both lines on
+the peak's GAIN over entry, reusing the same settings fractions:
+cross = entry + `harvest_collapse_drawdown_fraction` × (peak − entry)
+(half the rise given back at the default 0.50); recovery = entry +
+(1 − `harvest_collapse_recovery_fraction`) × (peak − entry). BOTH
+lines were relativized: the price-based recovery line
+(peak × (1 − 0.20)) sits BELOW entry whenever the peak gain is under
+~25%, where "recovery" is meaningless. `forecast/harvest.py`'s
+`_collapse_confirmed` and `backtest/replay.py`'s completion index keep
+the price-based rule untouched — the harvest/legacy path is out of
+scope, per the ruling. Why it matters: a +20% event (peak 1.2, entry
+1.0) previously confirmed only on a fall below 0.60 (40% below entry),
+so pump-and-hold paths stayed censored past the cap; it now confirms
+at 1.10.
+
+Fixture re-derivation (fixtures.md, entry 1.0000 throughout). NO
+fixture's emitted label set changes under the new rule — confirmation
+is judged on the global peak and no label records the confirmation
+time — but four derivations/checkpoints change, recorded here:
+
+- Fixture 1 (peak 2.6): cross 1.30 → 1.80; the crossing on the decline
+  moves 6.1667h → 4.1667h (grid). Recovery line 2.08 → 2.28. Still
+  confirmed; labels unchanged.
+- Fixture 2 (peak 3.2 @504h): cross 1.60 → 2.10; crossing 530.0000h →
+  521.9167h (grid). Still confirmed; labels unchanged.
+- Fixture 3 (monotone rise to cap): no fall ever → still unconfirmed /
+  censored. Unchanged.
+- Fixtures 4/4B (flat ±2%): no qualifying rise; confirmation never
+  invoked. Unchanged.
+- Fixture 5 (spike 2.0, instant retrace to 1.0): cross 1.00 → 1.50,
+  recovery 1.60 → 1.80; the retrace print (1.0000) now lands strictly
+  BELOW the cross line (previously it landed exactly ON it, which
+  pinned the ≤ comparison). Verdict UNCHANGED: still confirmed, still
+  the documented known false positive — not "fixed", per the ruling.
+- Fixture 5B (thin depth at the spike): spot confirmation identical to
+  fixture 5 → still confirmed; EV labels unchanged.
+- Fixture 6 (Peak B 3.66): cross 1.83 → 2.33; crossing on B's decline
+  moves 16.0833h → 15.0000h (grid). Still confirmed; labels unchanged.
+  JUSTIFICATION CHANGE: fixtures.md's robustness note ("Peak A is
+  unconfirmed under per-peak semantics too") no longer holds — under
+  gain-relative lines A's own cross is 1.70, its give-back bottomed at
+  1.30, and no recovery to A's recovery line (2.12) occurs within 4h
+  of A's crossing, so A WOULD confirm under a per-peak reading. The
+  implemented function is global-peak only, so the label outcome is
+  unchanged; only the doc's justification is superseded.
+  (fixtures.md itself lives outside the repo; the parent may apply
+  these four walk updates there.)
+- Fixture 6B (Peak B 3.66 @14h): cross → 2.33; crossing on the decline
+  moves 18.0000h → ~16.9h (grid). Still confirmed; labels unchanged.
+
+Test expectations re-derived (each marked RE-DERIVED in place):
+- `tests/test_event_peak_confirmation.py` — rewritten for the new
+  lines (entry 1.0, peak 10: cross 5.5 / recovery 8.2). The
+  exactly-50%-of-price boundary pair became the half-the-GAIN boundary
+  pair (fall to 5.5 confirms, inclusive; 5.6 does not). The 49%-fall
+  case FLIPPED verdict: a fall to 5.1 gives back 54.4% of the gain and
+  now confirms. The 4h-recovery boundary print moved 8.0 → 8.2
+  (exactly on the new recovery line); the late-recovery print moved
+  8.0 → 8.5. Added the required pair: pump-and-hold (peak 1.25,
+  settles 1.10 — 60% give-back) CONFIRMS; holding 80% of the gain
+  (settles 1.20) does NOT.
+- `tests/test_event_censoring_edges.py` — case (3) split in two: the
+  unconfirmed-peak case now falls only to 1.30 (retains 60% of the
+  gain; cross line 1.25 never crossed) and stays
+  censored/unconfirmed_peak; the OLD case-(3) path (fall to 1.05, a
+  90% give-back the price rule left censored) is now a completed
+  event — the labeler-level pump-and-hold proof.
+- `tests/test_event_fixture_slow.py` — the mid-build dip: the prefix
+  (≤504h) still confirms nothing, but by the global-peak semantics
+  (the prefix's maximum is its final print), not the dip's depth; the
+  dip segment in isolation now CONFIRMS the 1.50 plateau peak
+  (crossing 1.25 crossed at the 1.125 bottom, no recovery to 1.40
+  within 4h) — pinned as the new rule's behavior. Day-0/day-10 label
+  expectations unchanged (the labeler judges the full series' global
+  peak, 3.10).
+
+### Tests
+
+- New `tests/test_event_falsification_gates.py` (14 tests): the four
+  gate states at the status layer; mission merge keeps the 24h keys;
+  denominators through the real chain (n=10 and n=40 gradings →
+  not_yet with the floor-100 shortfall; an inverted 320-row ranking →
+  F1 failed → falsified; the cells suite's clearing builders →
+  validated); `run_harness` stamps the block (6 bars, summaries
+  denominating all 5 seeded points, entry_event/exit_event cells
+  beside the unchanged event_forecast cells); the engine flip
+  (falsified gate → status "falsified" + red health + forecasts still
+  written; not-yet gate → "ok"; unreadable gate → "ok", no key).
+- Full gate on the branch (2026-12-07): pytest — the whole suite run
+  in six chunks (a single -x run was SIGTERM'd under box contention;
+  chunk logs in the agent's scratch, results identical in shape to a
+  single run): every chunk green except ONE failure,
+  `tests/test_paper_api.py::test_candidates_endpoint`, which pinned
+  the /paper/candidates payload's EXACT key set; the payload
+  legitimately gains the 8 event-gate keys via the merged mission
+  status, so the test's expected set was extended (with a §6.2
+  comment) and the file re-verified green (8 passed). Accumulated
+  coverage 82.33% vs the 75.7% floor. Ruff: my 10 files clean; the
+  whole tree carries exactly the base tip's 3 pre-existing errors +
+  2 pre-existing unformatted files (all in `scripts/campaign_*.py`,
+  flagged by this VM's newer ruff 0.16.4; verified identical on a
+  pristine 7d55471 worktree — zero new findings). Mypy over all
+  MYPY_PACKAGES: clean (3 errors found in my new code during the run
+  — a keyword-only `_ladder_gain` argument, a `result` redefinition,
+  a `datetime | None` assignment — all fixed and re-verified).
+  check_broken_imports / check_declared_deps / check_lock_sync: OK.
+- Diff: 10 files, +876/−95 on tracked files plus the new test file —
+  `forecast/labels.py` (gain-relative confirmation + caller),
+  `forecast/event_engine.py` (gate consult + status flip),
+  `validation/harness.py` (3 loaders + run_harness grading block),
+  `validation/report.py` (report fields), `validation/status.py`
+  (event gate + mission merge), tests: `test_event_falsification_gates.py`
+  (new, 14), `test_event_peak_confirmation.py` (rewritten, 12),
+  `test_event_censoring_edges.py` (case 3 split, 7),
+  `test_event_fixture_slow.py` (dip test re-derived),
+  `test_paper_api.py` (payload key set +8).
+
+## Forecast write-stall FIX + DEPLOY + SWAP RETRY — 2026-12-07 (fix agent)
+
+### The fix (committed as b21e332, on main as 566ca56)
+- `forecast/engine.py`, `forecast/event_engine.py`, `forecast/labels.py`:
+  the single end-of-pass commit in `maybe_run_forecast` is replaced by
+  bounded commit boundaries inside the pass. Label sub-passes commit in
+  batches of 500 processed units AND at least every 10 s of wall time
+  (`_LABEL_WRITE_BATCH_SIZE`, `_LABEL_WRITE_MAX_HOLD_SECONDS`); assembly
+  and training compute run after a commit, never inside an open write
+  transaction; `_predict` in both engines commits every 500 appended
+  forecasts AND at least every 10 s (`_FORECAST_WRITE_BATCH_SIZE`,
+  `_FORECAST_WRITE_MAX_HOLD_SECONDS`). `record_health` plumbing
+  untouched. Semantics unchanged — only commit boundaries moved.
+- Proofs (in `tests/test_forecast_txn_boundaries.py` +
+  `tests/fixtures/forecast_pass_golden.json`): golden output-equivalence
+  against pre-fix code (labels 13,940; forecasts 16; backtest_results
+  30; health 7 — byte-identical modulo ids/timestamps/git_sha);
+  lock-interleave test (a second connection's `record_health` writes
+  land within the 30 s busy_timeout at every pass stage, incl. blocked
+  training); slow-prediction interleave test (2 s/asset inference still
+  interleaves via the 10 s time bound — this test fails on count-only
+  batching). Full gate green twice (ruff, format, mypy, import/dep/lock
+  checks, pytest).
+
+### Deploy + live proof on the OLD DB (2026-12-07, UTC)
+- Iteration 1 (count-only batching) deployed 12:03, service restarted
+  (MainPID 3343639; the restart killed the pass stalled since 07:36:38 —
+  expected and necessary). Labels interleaved cleanly 12:14–14:03 and
+  v1 training committed 14:04:05 (backtest_runs id 8), but v1 `_predict`
+  then held the write lock ~17 min per 500-batch (~2 s/asset × 10,463
+  assets): health froze at 14:04:05. Live proof FAILED on the
+  no-gap->2-min bar; root cause read off py-spy
+  (`_predict` → `_feature_contributions` → `predict_proba`).
+- Iteration 2 (added the 10 s wall-clock bound) gated green, deployed,
+  service restarted 15:13 (MainPID 3542184). The killed iteration-1
+  pass had by then committed 1,000 v1 forecasts (fc_max 14:51:32, past
+  the 2026-12-03 23:02:50 bar).
+- Event segment, standalone against the live old DB (4 attempts):
+  bounded batches committed 8,521 new gbm-hist-v2-event forecasts
+  (10,463 → 18,984) with health landing throughout, except during
+  episodes of an EXTERNAL write-lock holder (≥30 s holds at ~15:50,
+  16:22–16:27, ~16:29, ~16:47, ~17:20 UTC) that froze even the
+  service's own heartbeats (16:47:37–16:48:38) and killed attempts 1,
+  2 and 4 at single inserts. The holder is service-internal, episodic,
+  NOT in forecast/* (25 min of 1–2 s lock probes with no proof running
+  showed zero holds); attribution unproven. No standalone event run
+  reached completion.
+- Detached pre-fix test on the merged file (PID 3176052): log ends at
+  its 08:37:12 "first flush: write transaction now open"; the process
+  vanished without a completion record (merged-file WAL mtime 10:37).
+
+### Swap retry (2026-12-07 17:24 UTC) — FAILED on memory, rolled back
+- Guarded protocol followed: service stopped; merged file re-verified
+  features == 180,228,830; `serpent.db` → `serpent.db.pre-campaign-20261205`;
+  `serpent.db.campaign-merged-20261207` → `serpent.db`; service started
+  (MainPID 3666982).
+- The verification forecast pass ran 17:58–~22:45 with health writes
+  landing throughout and essentially zero lock failures: labels grew
+  3,046,741 → 9,947,779 (seed + dense + event labels, all committed in
+  batches — the txn fix held at merged scale).
+- The pass then died: kernel OOM-killed the service process
+  (anon-rss 9,656,596 kB of ~12 GB) in the sample-collection/training
+  stage immediately after the label phase; systemd auto-restarted
+  (NRestarts=2, new MainPID 3979034). No forecasts were written; the
+  pass cannot complete on the merged DB at this memory ceiling — a
+  merged-scale memory wall in sample assembly, NOT a lock problem and
+  NOT introduced by the txn fix.
+- Rollback executed per protocol: service stopped 23:1x; merged file
+  (now 56,373,628,928 B incl. the 6.9M new labels) renamed back to
+  `serpent.db.campaign-merged-20261207` (+wal/shm) and PRESERVED;
+  `serpent.db.pre-campaign-20261205` renamed back to live `serpent.db`;
+  service started (MainPID 4001375). Verified live on the old DB:
+  features 17,660,294; health_max fresh (23:14:46); snap_max
+  2026-12-07 23:00:00 and advancing; labels 2,766,351; forecasts
+  gbm-hist-v1 233,070 (max 2026-12-07 14:51:32), gbm-hist-v2-event
+  18,984 (max 2026-12-07 17:21:19).
+- Close-out items conditioned on swap success do NOT apply: nothing
+  was deleted (the pre-campaign file is the live DB again); no
+  post-swap census. The merged DB remains on the VPS awaiting a
+  memory fix (streaming/chunked sample assembly) or a bigger host
+  before any future swap retry.
+
+### Memory-wall fix + swap (2026-12-08) — streaming assembly; merged DB LIVE, verification pass running
+- Dither chose the code fix over a bigger host (2026-12-08 05:50 PST).
+  Sample assembly in both engines rewritten to streaming: column-only
+  `yield_per` streams replace the ORM `.all()` materializations in
+  `ForecastEngine._collect_samples` and
+  `EventForecastEngine._collect_event_samples`; semantics unchanged.
+- Gate: golden test byte-identical (3/3); census equivalence vs the
+  legacy reference passed; memory-bound test passed (VmHWM 305,236 kB
+  on a 1.04M-row synthetic); full project gate green (coverage 82.49%
+  vs 75.7% floor; 2 load-flake failures pass isolated in both fixed
+  and pristine trees). Independent adversarial verifier: 5/5 PASS.
+- Deployed to the VPS with SHA-256 verification (forecast/engine.py
+  d100cd0f…, forecast/event_engine.py 59bfc51a…); the six pre-existing
+  uncommitted live fixes and the txn fix preserved in the tree.
+- Old-DB proof: v1 training completed 2026-12-08 16:40:49 UTC under
+  the new code; v1 forecasts reached 233,273 (max 16:52:48 UTC);
+  service peak VmHWM 826,684 kB (~0.81 GB) vs the ~9.7 GB that
+  OOM-died on 2026-12-07.
+- SWAP EXECUTED 2026-12-08 16:58 UTC (guarded protocol): service
+  confirmed stopped; merged features re-verified == 180,228,830;
+  files swapped with WAL/SHM sidecars; service restarted on the
+  merged DB (MainPID 790433). Old DB preserved offline as
+  `serpent.db.old-live-20261208` (+wal/shm);
+  `serpent.db.pre-campaign-20261205` NOT deleted (superseded by the
+  import order below).
+- Parent live-verified 17:0x UTC: live serpent.db is the merged file
+  (56,374,673,408 B); service active, NRestarts 0, VmHWM 382,336 kB;
+  labels 9,947,779 (first pass in its label phase); snapshots
+  advancing on the merged DB (max 16:59:30 UTC); no lock errors.
+- OPEN at record time: the first merged-DB pass has not yet reached
+  sample assembly (the 2026-12-07 OOM point). Success bar: assembly
+  survives with peak RSS ≤ 6 GB and the first post-swap v1 +
+  v2-event forecasts land. A parent-side watch (hook
+  hypecoin-merged-watch, 10-min poll) reports the moment the bar is
+  met or any failure (OOM / RSS breach / service down / rollback)
+  occurs.
+- NEXT (Dither-ordered 2026-12-08 08:57 PST): once the merged DB is
+  accepted and working, import the old DB (serpent.db.old-live-
+  20261208) into it via the campaign history-import tooling —
+  features, snapshots, labels, forecasts — with per-table
+  before/after counts and integrity_check + foreign_key_check;
+  only after the import verifies, delete the old-live file set and
+  enumerate it.
+
+## VPS RECONCILIATION + REPO CLEANUP — 2026-12-18
+
+- **VPS vs GitHub comparison (read-only census, 2026-12-18):** live HEAD
+  `b344cf2` (2026-12-03) is an ancestor of GitHub main; no unpublished
+  commits. Six uncommitted production fixes existed only on the VPS and
+  superseded GitHub (`common/config.py`, `crawlers/sources/whale_tracker.py`,
+  `ingestion/data_quality.py`, `ingestion/service.py`, `mempool/evm.py`,
+  `ops/notifier.py`, +199/−20), plus untracked `backfill-prep/` tooling.
+  The three forecast overlays were byte-identical to main. A redeploy from
+  GitHub main before this reconciliation would have regressed all six fixes.
+  `[verified 2026-12-18]`
+- **PR #11 — CI lint/format fix:** merged `3c77a03` (head `4f3b96f`).
+  Root cause of red CI: `ruff format --check` on
+  `scripts/campaign_b_orchestrator.py` + `scripts/campaign_features_loader.py`,
+  with 3 further ruff errors behind it (F401, 2× B904), all fixed.
+- **PR #12 — six VPS fixes + backfill-prep landed:** merged `bab2f1e`
+  (head `2e51446`). Five of six files byte-identical to VPS blobs;
+  `ingestion/service.py` carries a documented +6-line deviation seeding the
+  `website_probe` source in `ensure_reference_data` (fresh-DB correctness);
+  two `backfill-prep/` scripts ruff-formatted (semantics-preserving).
+  New tests: `tests/test_vps_live_fixes.py`; notifier tests updated to the
+  ntfy JSON publish contract.
+- **PR #13 — Dependabot dev-deps consolidated:** merged `635644a`
+  (head `b49ce64`). 8 of 9 bumps landed with companion pins
+  (`python-discovery` 1.6.1, `yarl` 1.25.1) so the lock resolves;
+  Dependabot PRs #2–#6, #8–#10 closed as superseded. Pillow 13.0.0
+  excluded: pinned streamlit 1.62.0 caps `pillow<13` (first compatible
+  streamlit is 1.67.0); PR #7 closed as blocked on a streamlit upgrade.
+- **PR #14 — amendments landed:** `amendments/falsification-gates-gain-relative`
+  rebased `792d1a6` → `159cb07` onto reconciled main (gain-relative peak
+  confirmation + F1–F6 falsification gates; forecast conflicts auto-merged
+  preserving bounded-txn/streaming fixes, STATE.md entries both kept),
+  merged `590d006`, branch pruned. Repo is main-only, zero open PRs.
+- **Full local gate:** 1945 passed / 0 failed / 21 skipped, coverage
+  82.52% (floor 75.7%); ruff check/format, mypy, broken-import,
+  declared-deps, and lock-sync guards all pass. `[verified 2026-12-18]`
+- **Repo settings enabled:** delete-branch-on-merge, Dependabot alerts +
+  security updates, secret scanning + push protection, private
+  vulnerability reporting. Branch ruleset/CodeQL NOT enabled
+  (recommendation only; coverage workflow pushes to main).
+- **NOT done / remaining:** VPS deploy/restart (live still `b344cf2` +
+  uncommitted fixes; deploy only on explicit direction, now safe from
+  reconciled main); DB backup (none exists; live DB 61.8 GB, disk 83%
+  full, old-live DB still present, import/delete step open); frozen
+  pipeline (decision time stuck at 2026-12-18 06:36 UTC restart,
+  gbm-hist-v2-event forecasts stale since 2026-12-14, database-locked
+  warnings); Oracle trial-content retrieval deadline 2026-12-22;
+  pillow/streamlit upgrade; `reports/` + `.freebuff/project-id`
+  tracked-despite-gitignore decision.

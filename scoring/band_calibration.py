@@ -210,7 +210,7 @@ def refresh_band_calibration(
 # mid-range confidence and dominated the calibration error.
 #
 # Fix: confidence becomes the calibrated survival probability conditioned on
-# (risk band, lifecycle phase at score time), fit ONLY on v2_bounded
+# (risk band, lifecycle phase at score time), fit ONLY on v3_bounded
 # evaluated outcomes at or before an explicit cutoff (the harness reference
 # set — out-of-sample by construction; the harness measures the result on
 # the post-cutoff eval set). Evidence completeness moves out of confidence
@@ -258,7 +258,7 @@ def refresh_phase_confidence(
     session: Session,
     *,
     cutoff: datetime | None = None,
-    label_version: str = "v2_bounded",
+    label_version: str = "v3_bounded",
     min_samples: int = _PHASE_CONFIDENCE_MIN_SAMPLES,
 ) -> dict[str, Any]:
     """Fit the (risk band, lifecycle phase) -> survival map on the reference set.
@@ -320,15 +320,13 @@ def refresh_phase_confidence(
             skipped += 1
             continue
         survived = 1 if survived_flag else 0
-        cell_bucket = cells.setdefault((band, phase), [0, 0])
-        cell_bucket[0] += survived
-        cell_bucket[1] += 1
-        phase_bucket = phase_totals.setdefault(phase, [0, 0])
-        phase_bucket[0] += survived
-        phase_bucket[1] += 1
-        band_bucket = band_totals.setdefault(band, [0, 0])
-        band_bucket[0] += survived
-        band_bucket[1] += 1
+        for bucket in (
+            cells.setdefault((band, phase), [0, 0]),
+            phase_totals.setdefault(phase, [0, 0]),
+            band_totals.setdefault(band, [0, 0]),
+        ):
+            bucket[0] += survived
+            bucket[1] += 1
 
     def _level_value(band: RiskBand, phase: int) -> tuple[float, str]:
         cell = cells.get((band, phase))

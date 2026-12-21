@@ -116,7 +116,7 @@ def run_backtest_autopilot(session: Session, *, decision_ts=None) -> dict[str, o
             start=start,
             end=decision_ts,
             top_k=settings.backtest_autopilot_top_k,
-            forward_hours=settings.backtest_autopilot_forward_hours,
+            event_cap_hours=settings.backtest_autopilot_event_cap_hours,
             feature_source=settings.backtest_autopilot_feature_source,
         )
     except Exception as exc:  # noqa: BLE001 - a failed backtest must surface as health, not vanish.

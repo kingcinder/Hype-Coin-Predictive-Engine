@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from common.config import get_settings
 from common.enums import AlertState, AlertType, RiskBand
+from common.forecast_denomination import collapse_feature_value
 from common.logging import get_logger
 from common.time import utc_now
 from engine.price_stream import PriceUpdate, broadcast_price
@@ -166,7 +167,10 @@ class ScoringEngine:
             # It stays None when the blend fails and the row is rule-only.
             write_weights: dict[str, float] | None = None
             try:
-                ml_score = raw.get("collapse_probability_24h")
+                # Denomination-aware (S19): the ML blend reads whichever
+                # collapse feature the factory sourced — event-denominated
+                # for v2 forecasts, legacy 24h for v1.
+                ml_score, _ml_denomination = collapse_feature_value(raw)
                 h_score = raw.get("ignition_signal")
 
                 # Cross-source signal fusion: boost confidence when
@@ -225,7 +229,7 @@ class ScoringEngine:
             # Derive the ML-specific risk band from the collapse probability
             # so the ML scorer gets independent outcome feedback.
             ml_risk_band: str | None = None
-            ml_collapse_prob = raw.get("collapse_probability_24h")
+            ml_collapse_prob, _ml_band_denomination = collapse_feature_value(raw)
             if ml_collapse_prob is not None:
                 try:
                     ml_risk_band = band_from_collapse_probability(
@@ -696,15 +700,15 @@ class ScoringEngine:
     ) -> None:
         """Record a risk outcome for adaptive calibration.
 
-        Only records outcomes for non-GREEN bands so the calibrator has
-        meaningful signal to learn from (GREEN tokens are expected to be safe).
+        Records outcomes for every band, GREEN included: live GREEN
+        false-negatives are exactly the failure class calibration and
+        band validation need to see, and excluding GREEN left them
+        structurally blind to it.
         ``ml_risk_band`` is the ML-specific band from the forecast model and
         ``heuristic_band`` is the heuristic-layer band from the crawler
         ignition signal — when provided, those scorers receive independent
         outcome feedback stored separately in ``RiskOutcome.details``.
         """
-        if score.risk_band == RiskBand.GREEN.value:
-            return
         try:
             from risk_engine.outcomes import record_risk_outcome
 

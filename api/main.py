@@ -75,6 +75,7 @@ from api.schemas import (
 from api.trading_routes import router as trading_router
 from common.config import get_settings
 from common.enums import AlertState
+from common.forecast_denomination import view_forecast
 from common.logging import get_logger
 from common.network import validate_network_exposure
 from common.time import utc_now
@@ -1336,6 +1337,10 @@ def _prelaunch_row(session: Session, row: models.PrelaunchCandidate) -> Prelaunc
 def _forecast_row(session: Session, row: models.Forecast) -> ForecastRow:
     asset = session.get(models.Asset, row.asset_id)
     chain = session.get(models.Chain, asset.chain_id) if asset else None
+    # Denomination-aware (S19): surface p_event and the row's
+    # denomination so API clients never read an event-based row's
+    # probabilities or expected hours as 24h-window quantities.
+    view = view_forecast(row)
     return ForecastRow(
         id=row.id,
         asset_id=row.asset_id,
@@ -1344,11 +1349,13 @@ def _forecast_row(session: Session, row: models.Forecast) -> ForecastRow:
         decision_ts=row.decision_ts,
         p_ignition_24h=row.p_ignition_24h,
         p_collapse_24h=row.p_collapse_24h,
+        p_event=view.p_event if view else None,
         expected_hours_to_peak=row.expected_hours_to_peak,
         expected_hours_to_collapse=row.expected_hours_to_collapse,
         calibration_bucket=row.calibration_bucket,
         calibrated=row.calibrated,
         model_version=row.model_version,
+        denomination=view.denomination if view else "24h",
         details=row.details,
     )
 
@@ -1381,6 +1388,14 @@ def forecasts(
     rows = session.scalars(
         select(models.Forecast)
         .where(models.Forecast.decision_ts == latest_ts)
+        # Denomination note (S19): a decision_ts batch is written by a
+        # single training run under one model_version, so every row in
+        # the batch shares one denomination and ordering by the stored
+        # collapse column is denomination-consistent within the batch.
+        # Each returned row carries its ``denomination`` so clients can
+        # label the values correctly. If a future writer ever mixes
+        # denominations in one batch, this ordering must switch to the
+        # accessor value from common.forecast_denomination.
         .order_by(desc(models.Forecast.p_collapse_24h))
         .limit(limit)
     ).all()

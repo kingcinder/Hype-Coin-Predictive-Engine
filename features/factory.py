@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import median
@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from common.config import get_settings
 from common.enums import IgnitionEventType, LifecyclePhase
+from common.forecast_denomination import DENOMINATION_24H, DENOMINATION_EVENT, view_forecast
 from common.logging import get_logger
 from common.time import ensure_utc, utc_now
 from features.definitions import FEATURE_NAMES
@@ -43,6 +44,67 @@ class FeatureValue:
     source_count: int = 0
     freshness_score: float = 0.0
     source_refs: dict[str, object] | None = None
+
+
+# Task 16 (spec §4 layer 3) — distribution ensemble constants. The
+# effort-vs-result ratio is dimensionless with 1.0 = neutral (recent
+# effort buys the same depth-normalized price response as earlier
+# effort); the vote threshold sits meaningfully above neutral so
+# ordinary noise does not read as distribution. The ratio is capped
+# so a near-zero recent response (price pinned while volume prints)
+# cannot produce an unbounded value.
+DISTRIBUTION_EVR_VOTE_THRESHOLD = 1.5
+_EFFORT_RESULT_CAP = 10.0
+_EFFORT_RESULT_WINDOW = 12
+# Top-holder net flow differences the top 10 wallets by balance at
+# decision time; fewer than half of them covered by the prior
+# snapshot makes the partial sum a misreading, not a flow.
+_TOP_HOLDER_FLOW_MIN_COVERAGE = 5
+# "Holder-count growth ≈ 0" operationalized: at or below this many
+# holders/hour the count reads as stalled (flat or shrinking).
+_HOLDER_STALL_MAX_GROWTH_PER_HOUR = 0.5
+
+
+@dataclass(frozen=True)
+class DistributionVotes:
+    """The three layer-3 accelerate votes (spec §4), as booleans.
+
+    Votes only — this object carries no exit action. The exit policy
+    (Task 9) consumes ``accelerates``: on an ARMED position, ≥ 2 of 3
+    active votes pulls the next ladder tranche forward. Votes never
+    arm the ladder by themselves and never fire an exit alone.
+    """
+
+    effort_vs_result: bool = False
+    top_holder_net_flow: bool = False
+    holder_stall: bool = False
+
+    @property
+    def active_count(self) -> int:
+        return sum((self.effort_vs_result, self.top_holder_net_flow, self.holder_stall))
+
+    @property
+    def accelerates(self) -> bool:
+        return self.active_count >= 2
+
+
+def distribution_votes(features: Mapping[str, FeatureValue]) -> DistributionVotes:
+    """Derive the accelerate votes from a built feature vector.
+
+    A missing feature is a neutral (inactive) vote, never an active
+    one: absent evidence degrades the ensemble to the layers under
+    it instead of fabricating a distribution signal.
+    """
+    evr = features.get("effort_vs_result_depth_normalized")
+    flow = features.get("top_holder_net_flow")
+    stall = features.get("holder_stall")
+    return DistributionVotes(
+        effort_vs_result=bool(
+            evr is not None and not evr.missing and evr.value > DISTRIBUTION_EVR_VOTE_THRESHOLD
+        ),
+        top_holder_net_flow=bool(flow is not None and not flow.missing and flow.value < 0.0),
+        holder_stall=bool(stall is not None and not stall.missing and stall.value >= 1.0),
+    )
 
 
 @require_decision_ts
@@ -268,6 +330,31 @@ def compute_market_block(
     latest_market = market_rows[-1] if market_rows else None
     latest_liquidity = liquidity_rows[-1] if liquidity_rows else None
 
+    # Ticket 1 (M1) staleness guard: the market refresh revisits each known
+    # pair at most once per 24h, so the latest snapshot at decision time can
+    # be many hours old. Presenting it as current lets a token sit GREEN on
+    # pre-collapse data; past the configured bound the block reads as
+    # missing instead, routing the asset into the existing missing-data
+    # machinery (unknown-liquidity points, defaulted inputs) in the risk
+    # rules. Age is measured against decision time, so point-in-time
+    # replays with then-fresh rows are unaffected.
+    market_max_age = timedelta(seconds=get_settings().feature_market_max_age_seconds)
+    market_stale = (
+        latest_market is not None and decision_ts - ensure_utc(latest_market.ts) > market_max_age
+    )
+    liquidity_stale = (
+        latest_liquidity is not None
+        and decision_ts - ensure_utc(latest_liquidity.ts) > market_max_age
+    )
+    if market_stale or liquidity_stale:
+        log.debug(
+            "staleness guard: asset=%s market_stale=%s liquidity_stale=%s at %s",
+            getattr(asset, "id", "?"),
+            market_stale,
+            liquidity_stale,
+            decision_ts,
+        )
+
     current_price = _safe_float(latest_market.price_usd, None) if latest_market else None
     m5 = _latest_snapshot_before(market_rows, decision_ts - timedelta(minutes=5))
     h1 = _latest_snapshot_before(market_rows, decision_ts - timedelta(hours=1))
@@ -327,19 +414,47 @@ def compute_market_block(
         max([row.observed_at for row in liquidity_rows], default=None), decision_ts
     )
 
+    five_min_return = _pct_return(current_price, _safe_float(m5.price_usd, None) if m5 else None)
+    one_hour_return = _pct_return(current_price, _safe_float(h1.price_usd, None) if h1 else None)
+
+    # Ticket 1 step 3 (M4): drawdown from the trailing-24h peak, computed
+    # from rows already loaded. The risk rules previously had no price-
+    # trajectory input at all, so a pure price crater with intact reported
+    # liquidity accrued zero risk points.
+    window_start = decision_ts - timedelta(hours=24)
+    window_prices = [
+        price
+        for row in market_rows
+        if ensure_utc(row.ts) >= window_start
+        for price in [_safe_float(row.price_usd, None)]
+        if price is not None and price > 0
+    ]
+    drawdown_from_24h_peak: float | None = None
+    if window_prices and current_price is not None and current_price > 0:
+        peak = max(window_prices)
+        if peak > 0:
+            drawdown_from_24h_peak = max(0.0, (peak - current_price) / peak)
+
+    if market_stale:
+        # Every market-derived measurement describes the stale snapshot,
+        # not the token at decision time. Pair age is exempt: it is a fact
+        # about the pair's creation, not a market measurement.
+        five_min_return = None
+        one_hour_return = None
+        volume_accel = None
+        buy_sell_ratio = None
+        buys = None
+        volatility = None
+        venue_agreement = None
+        drawdown_from_24h_peak = None
+    if liquidity_stale:
+        latest_liq = None
+        liquidity_change = None
+        spread_estimate = None
+
     values = [
-        _feature(
-            "five_min_return",
-            _pct_return(current_price, _safe_float(m5.price_usd, None) if m5 else None),
-            source_count,
-            market_freshness,
-        ),
-        _feature(
-            "one_hour_return",
-            _pct_return(current_price, _safe_float(h1.price_usd, None) if h1 else None),
-            source_count,
-            market_freshness,
-        ),
+        _feature("five_min_return", five_min_return, source_count, market_freshness),
+        _feature("one_hour_return", one_hour_return, source_count, market_freshness),
         _feature("volume_acceleration", volume_accel, source_count, market_freshness),
         _feature("liquidity_depth", latest_liq, source_count, liquidity_freshness),
         _feature("liquidity_change", liquidity_change, source_count, liquidity_freshness),
@@ -349,6 +464,7 @@ def compute_market_block(
         _feature("spread_estimate", spread_estimate, source_count, liquidity_freshness),
         _feature("volatility", volatility, source_count, market_freshness),
         _feature("venue_agreement", venue_agreement, source_count, market_freshness),
+        _feature("drawdown_from_24h_peak", drawdown_from_24h_peak, source_count, market_freshness),
     ]
     return {value.name: value for value in values}
 
@@ -467,6 +583,11 @@ class FeatureFactory:
         holder_count, holder_growth, concentration = self._holder_features(
             session, asset.id, decision_ts
         )
+        top_holder_net_flow = self._top_holder_net_flow(session, asset.id, decision_ts)
+        holder_stall = self._holder_stall(session, asset.id, decision_ts)
+        effort_vs_result = self._effort_vs_result(market_rows, liquidity_rows, decision_ts)
+        net_inflow = self._net_inflow(liquidity_rows, decision_ts)
+        buyer_acceleration = self._buyer_acceleration(market_rows, decision_ts)
         flags = self._contract_flag_count(session, asset.id, decision_ts)
         deployer_history = self._deployer_history(session, asset.id, decision_ts)
         mention_velocity, narrative_acceleration = self._attention_features(
@@ -484,13 +605,40 @@ class FeatureFactory:
             session, asset, decision_ts, source_names=source_names
         )
         rpc_pool_health = self._rpc_pool_health(session, asset, decision_ts)
-        collapse_probability = self._forecast_probability(session, asset.id, decision_ts)
+        collapse_probability, collapse_denomination = self._forecast_probability(
+            session, asset.id, decision_ts
+        )
+        collapse_probability_24h = (
+            collapse_probability if collapse_denomination == DENOMINATION_24H else None
+        )
+        collapse_probability_event = (
+            collapse_probability if collapse_denomination == DENOMINATION_EVENT else None
+        )
+        # Event-form scoring inputs (design doc §3 delegation): published
+        # only when the latest usable forecast is a v2 event row, so the
+        # keys reach compute_scores exactly for the assets the event
+        # forecaster has scored — and for no one else.
+        event_p, event_peak_gain, event_hours_to_peak = self._forecast_event_inputs(
+            session, asset.id, decision_ts
+        )
         website_presence = self._url_evidenced_before(session, asset.website_url, decision_ts)
         github_presence = self._url_evidenced_before(session, asset.github_url, decision_ts)
 
         lifecycle_phase = self._lifecycle_phase(session, asset.id, decision_ts)
 
         values = list(market_block.values()) + [
+            _feature(
+                "net_inflow_ratio",
+                net_inflow,
+                1 if net_inflow is not None else 0,
+                1.0 if net_inflow is not None else 0.0,
+            ),
+            _feature(
+                "unique_buyers_acceleration",
+                buyer_acceleration,
+                1 if buyer_acceleration is not None else 0,
+                1.0 if buyer_acceleration is not None else 0.0,
+            ),
             _feature(
                 "holder_count",
                 holder_count,
@@ -508,6 +656,24 @@ class FeatureFactory:
                 concentration,
                 1 if concentration is not None else 0,
                 1.0 if concentration is not None else 0.0,
+            ),
+            _feature(
+                "effort_vs_result_depth_normalized",
+                effort_vs_result,
+                1 if effort_vs_result is not None else 0,
+                1.0 if effort_vs_result is not None else 0.0,
+            ),
+            _feature(
+                "top_holder_net_flow",
+                top_holder_net_flow,
+                1 if top_holder_net_flow is not None else 0,
+                1.0 if top_holder_net_flow is not None else 0.0,
+            ),
+            _feature(
+                "holder_stall",
+                holder_stall,
+                1 if holder_stall is not None else 0,
+                1.0 if holder_stall is not None else 0.0,
             ),
             _feature(
                 "mention_velocity",
@@ -590,9 +756,33 @@ class FeatureFactory:
             _feature("rpc_pool_health", rpc_pool_health, 1, 1.0),
             _feature(
                 "collapse_probability_24h",
-                collapse_probability,
-                1 if collapse_probability is not None else 0,
-                1.0 if collapse_probability is not None else 0.0,
+                collapse_probability_24h,
+                1 if collapse_probability_24h is not None else 0,
+                1.0 if collapse_probability_24h is not None else 0.0,
+            ),
+            _feature(
+                "collapse_probability_event",
+                collapse_probability_event,
+                1 if collapse_probability_event is not None else 0,
+                1.0 if collapse_probability_event is not None else 0.0,
+            ),
+            _feature(
+                "p_event",
+                event_p,
+                1 if event_p is not None else 0,
+                1.0 if event_p is not None else 0.0,
+            ),
+            _feature(
+                "expected_peak_gain_pct",
+                event_peak_gain,
+                1 if event_peak_gain is not None else 0,
+                1.0 if event_peak_gain is not None else 0.0,
+            ),
+            _feature(
+                "expected_hours_to_peak",
+                event_hours_to_peak,
+                1 if event_hours_to_peak is not None else 0,
+                1.0 if event_hours_to_peak is not None else 0.0,
             ),
             _feature(
                 "lifecycle_phase",
@@ -673,6 +863,77 @@ class FeatureFactory:
                         decision_ts=decision_ts.isoformat(),
                     )
         return output
+
+    def _net_inflow(self, liquidity_rows: Sequence[Any], decision_ts: datetime) -> float | None:
+        """Net-inflow ratio: reserve growth over the configured lookback.
+
+        ``net_inflow_ratio = (reserve_now - reserve_prev) / reserve_prev``
+        where ``reserve_now`` is the latest print at or before
+        ``decision_ts`` and ``reserve_prev`` the latest print at or before
+        ``decision_ts - feature_net_inflow_lookback_hours``. The rows arrive
+        point-in-time gated (``ts`` and ``observed_at`` <= decision) from
+        ``_load_pit_market_inputs``. ``reserve_quote`` is the primary
+        series — on AMM pools its growth is the bonding-curve/pool-reserve
+        trajectory itself; where a pool's prints carry no quote reserves
+        the feature falls back to the ``reserve_usd`` series. Returns
+        ``None`` (missing) when neither series offers a current and a
+        prior print, or the prior reserve is non-positive.
+        """
+        lookback = timedelta(hours=get_settings().feature_net_inflow_lookback_hours)
+        rows = sorted(liquidity_rows, key=_liquidity_sort_key)
+        for attr in ("reserve_quote", "reserve_usd"):
+            series = [
+                (ensure_utc(row.ts), value)
+                for row in rows
+                if (value := _safe_float(getattr(row, attr, None), None)) is not None
+            ]
+            if not series:
+                continue
+            now_value = series[-1][1]
+            prior = [value for ts, value in series if ts <= decision_ts - lookback]
+            if not prior:
+                continue
+            prior_value = prior[-1]
+            if prior_value <= 0:
+                continue
+            return (now_value - prior_value) / prior_value
+        return None
+
+    def _buyer_acceleration(
+        self, market_rows: Sequence[Any], decision_ts: datetime
+    ) -> float | None:
+        """Unique-buyer acceleration: second difference of the buyer estimate.
+
+        With buyer estimates ``b(t-2), b(t-1), b(t)`` at the three most
+        recent snapshot times at or before ``decision_ts`` (the rows
+        arrive point-in-time gated from ``_load_pit_market_inputs`` — the
+        same walk ``unique_buyers_estimate`` is derived from),
+
+        ``acceleration = ((b(t) - b(t-1)) - (b(t-1) - b(t-2))) / spacing``
+
+        where ``spacing`` is the mean grid spacing in hours, so the value
+        reads in buyers/hour: positive when buyer growth is speeding up,
+        zero under steady linear growth. Returns ``None`` (missing) with
+        fewer than three buyer prints — a level and a single difference
+        cannot show curvature, and a fabricated 0 would read as "growth
+        stalled", the exact fake negative the evidence rules exist to
+        prevent. Multiple sources can share a snapshot ``ts``; the print
+        that wins is the last under ``_market_sort_key``, mirroring how
+        ``compute_market_block`` picks ``latest_market``.
+        """
+        points: dict[datetime, float] = {}
+        for row in sorted(market_rows, key=_market_sort_key):
+            buyers = _safe_float(row.buys, None)
+            if buyers is not None:
+                points[ensure_utc(row.ts)] = buyers
+        series = sorted(points.items())
+        if len(series) < 3:
+            return None
+        (t0, b0), (t1, b1), (t2, b2) = series[-3:]
+        spacing_hours = (t2 - t0).total_seconds() / 3600.0 / 2.0
+        if spacing_hours <= 0:
+            return None
+        return ((b2 - b1) - (b1 - b0)) / spacing_hours
 
     def _holder_features(
         self, session: Session, asset_id: int, decision_ts: datetime
@@ -780,6 +1041,203 @@ class FeatureFactory:
                     if hours > 0:
                         growth = (holder_count - float(prior_count or 0)) / hours
         return holder_count, growth, top_concentration
+
+    def _holder_snapshot_pair(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> tuple[dict[str, float], dict[str, float]] | None:
+        """Latest and immediately preceding holder snapshots, point-in-time.
+
+        Returns ``(latest_by_wallet, prior_by_wallet)`` balance maps for
+        the two most recent distinct snapshot ``ts`` at or before the
+        decision, or ``None`` when fewer than two snapshots exist.
+        Both the snapshot time and the observation time are gated at
+        the decision (the ``_holder_features`` discipline), so a
+        restated row observed after the decision cannot enter. Rows
+        are applied in ``(ts, observed_at, id)`` order, so where
+        several sources report the same wallet at the same ``ts`` the
+        freshest observation wins — mirroring ``insert_holder_once``'s
+        max-``observed_at`` update semantics.
+        """
+        rows = session.scalars(
+            select(models.Holder)
+            .where(
+                models.Holder.asset_id == asset_id,
+                models.Holder.ts <= decision_ts,
+                models.Holder.observed_at <= decision_ts,
+            )
+            .order_by(models.Holder.ts, models.Holder.observed_at, models.Holder.id)
+        ).all()
+        by_ts: dict[datetime, dict[str, float]] = {}
+        for row in rows:
+            by_ts.setdefault(ensure_utc(row.ts), {})[row.wallet_address] = _safe_float(
+                row.balance, 0.0
+            )
+        if len(by_ts) < 2:
+            return None
+        ordered = sorted(by_ts)
+        return by_ts[ordered[-1]], by_ts[ordered[-2]]
+
+    def _holder_balance_deltas(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> dict[str, float] | None:
+        """Per-wallet Δbalance between consecutive snapshots ≤ decision.
+
+        Task 16 Step 1 verified Branch A (reports/
+        holder-delta-verification-20261128.md): balances are stored
+        per (asset, wallet, ts) by both holder ingest paths, so the
+        delta is the difference of consecutive per-wallet balances —
+        derived here, never a stored column. A wallet present in only
+        one of the two snapshots has no difference: entering or
+        leaving the ranked list is not a measured flow.
+        """
+        pair = self._holder_snapshot_pair(session, asset_id, decision_ts)
+        if pair is None:
+            return None
+        latest, prior = pair
+        return {
+            wallet: balance - prior[wallet] for wallet, balance in latest.items() if wallet in prior
+        }
+
+    def _top_holder_net_flow(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> float | None:
+        """Sum of Δbalance over the top-10 holders at decision time.
+
+        Negative = the largest holders are distributing. Only top-10
+        wallets with a prior-snapshot row can be differenced; when
+        fewer than half of the top 10 are covered, the partial sum
+        would misread as a flow, so the feature is missing instead.
+        """
+        pair = self._holder_snapshot_pair(session, asset_id, decision_ts)
+        if pair is None:
+            return None
+        latest, prior = pair
+        if not latest:
+            return None
+        top10 = sorted(latest, key=lambda wallet: latest[wallet], reverse=True)[:10]
+        covered = [wallet for wallet in top10 if wallet in prior]
+        if len(covered) < _TOP_HOLDER_FLOW_MIN_COVERAGE:
+            return None
+        return float(sum(latest[wallet] - prior[wallet] for wallet in covered))
+
+    def _holder_stall(self, session: Session, asset_id: int, decision_ts: datetime) -> float | None:
+        """1.0 when holder count stalls while concentration rises.
+
+        Reads the two most recent ``holder_metrics`` rows at or before
+        the decision. The growth rate prefers the latest row's stored
+        ``holder_growth_per_hour`` (anchored ≥ 1h back by
+        ``record_holder_metrics``) and otherwise derives it from the
+        two rows' counts. Missing when either row lacks a count or a
+        concentration — an unobserved stall is not a stall.
+        """
+        metrics = session.scalars(
+            select(models.HolderMetric)
+            .where(
+                models.HolderMetric.asset_id == asset_id,
+                models.HolderMetric.ts <= decision_ts,
+            )
+            .order_by(models.HolderMetric.ts.desc())
+            .limit(2)
+        ).all()
+        if len(metrics) < 2:
+            return None
+        latest, prior = metrics[0], metrics[1]
+        if latest.holder_count is None or prior.holder_count is None:
+            return None
+        latest_top10 = _safe_float(latest.top10_pct, None)
+        prior_top10 = _safe_float(prior.top10_pct, None)
+        if latest_top10 is None or prior_top10 is None:
+            return None
+        growth = _safe_float(latest.holder_growth_per_hour, None)
+        if growth is None:
+            hours = (ensure_utc(latest.ts) - ensure_utc(prior.ts)).total_seconds() / 3600.0
+            if hours <= 0:
+                return None
+            growth = (float(latest.holder_count) - float(prior.holder_count)) / hours
+        stalled = growth <= _HOLDER_STALL_MAX_GROWTH_PER_HOUR and latest_top10 > prior_top10
+        return 1.0 if stalled else 0.0
+
+    def _effort_vs_result(
+        self,
+        market_rows: Sequence[Any],
+        liquidity_rows: Sequence[Any],
+        decision_ts: datetime,
+    ) -> float | None:
+        """Depth-normalized effort-vs-result over the recent prints.
+
+        The last ``_EFFORT_RESULT_WINDOW`` usable market prints
+        (point-in-time — the loader already gated ``ts`` and
+        ``observed_at`` at the decision) split into earlier and
+        recent halves. Effort is traded volume; result is the price
+        response per unit of quote depth, ``|Δprice| / mean_depth``
+        over the half, with depth from the liquidity prints inside
+        the half's span (falling back to the latest depth at or
+        before the decision).
+
+        ``evr = (V_recent / V_earlier) * (R_earlier / R_recent)``
+
+        1.0 is neutral; the value rises exactly on the distribution
+        pattern — volume climbing while each unit of depth buys less
+        price movement. Capped at ``_EFFORT_RESULT_CAP`` so a pinned
+        price cannot produce an unbounded reading. Missing with too
+        few prints, a volume-less half, no positive depth, or no
+        price response in either half (nothing was ever bought, so
+        there is no result to compare).
+        """
+        prints = [
+            row
+            for row in sorted(market_rows, key=_market_sort_key)
+            if _safe_float(row.price_usd, None) is not None
+            and _safe_float(row.price_usd, 0.0) > 0
+            and _safe_float(row.volume_usd, None) is not None
+        ][-_EFFORT_RESULT_WINDOW:]
+        if len(prints) < 4:
+            return None
+        mid = len(prints) // 2
+        halves = (prints[:mid], prints[mid:])
+
+        depths = sorted(
+            (
+                row
+                for row in liquidity_rows
+                if _safe_float(row.reserve_usd, None) is not None
+                and _safe_float(row.reserve_usd, 0.0) > 0
+            ),
+            key=_liquidity_sort_key,
+        )
+        latest_depth = _safe_float(depths[-1].reserve_usd, None) if depths else None
+        if latest_depth is None:
+            return None
+
+        def _half_depth(half: Sequence[Any]) -> float:
+            start, end = ensure_utc(half[0].ts), ensure_utc(half[-1].ts)
+            inside = [
+                _safe_float(row.reserve_usd, 0.0)
+                for row in depths
+                if start <= ensure_utc(row.ts) <= end
+            ]
+            return float(np.mean(inside)) if inside else latest_depth
+
+        volumes: list[float] = []
+        responses: list[float] = []
+        for half in halves:
+            volume = float(sum(_safe_float(row.volume_usd, 0.0) for row in half))
+            if volume <= 0:
+                return None
+            price_move = abs(
+                _safe_float(half[-1].price_usd, 0.0) - _safe_float(half[0].price_usd, 0.0)
+            )
+            depth = _half_depth(half)
+            if depth <= 0:
+                return None
+            volumes.append(volume)
+            responses.append(price_move / depth)
+        if responses[0] <= 0 and responses[1] <= 0:
+            return None
+        if responses[1] <= 0:
+            return _EFFORT_RESULT_CAP
+        evr = (volumes[1] / volumes[0]) * (responses[0] / responses[1])
+        return min(evr, _EFFORT_RESULT_CAP)
 
     def _contract_flag_count(
         self, session: Session, asset_id: int, decision_ts: datetime
@@ -1198,9 +1656,17 @@ class FeatureFactory:
             states
         )
 
-    def _forecast_probability(
+    def _latest_forecast_row(
         self, session: Session, asset_id: int, decision_ts: datetime
-    ) -> float | None:
+    ) -> models.Forecast | None:
+        """The latest usable forecast row for an asset at a decision time.
+
+        Shared by the forecast-derived feature readers. Ticket 1 (M2):
+        forecasts are written only inside training runs, so an unbounded
+        read carries a frozen probability forward indefinitely — past
+        the configured max-age bound the forecast is unknown and this
+        returns None.
+        """
         row = session.scalar(
             select(models.Forecast)
             .where(
@@ -1212,7 +1678,57 @@ class FeatureFactory:
         )
         if not row:
             return None
-        return float(row.p_collapse_24h)
+        forecast_max_age = timedelta(seconds=get_settings().feature_forecast_max_age_seconds)
+        if ensure_utc(decision_ts) - ensure_utc(row.decision_ts) > forecast_max_age:
+            return None
+        return row
+
+    def _forecast_probability(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> tuple[float | None, str | None]:
+        """Latest forecast's collapse probability, with its denomination.
+
+        Returns ``(value, denomination)`` where denomination is
+        ``"event"`` for event-based (v2) rows and ``"24h"`` for legacy
+        v1 rows — the value must only ever be published under the
+        feature name matching its denomination, so a v2 probability is
+        never fed back into the model as if it were a 24h probability.
+        ``(None, None)`` when no usable forecast exists.
+        """
+        row = self._latest_forecast_row(session, asset_id, decision_ts)
+        if row is None:
+            return None, None
+        view = view_forecast(row)
+        if view is None or view.p_collapse is None:
+            return None, None
+        return float(view.p_collapse), view.denomination
+
+    def _forecast_event_inputs(
+        self, session: Session, asset_id: int, decision_ts: datetime
+    ) -> tuple[float | None, float | None, float | None]:
+        """Latest forecast's event-form scoring inputs.
+
+        Returns ``(p_event, expected_peak_gain_pct,
+        expected_hours_to_peak)`` from the latest usable forecast row
+        when — and only when — that row is event-denominated (v2).
+        These are the keys ``compute_scores`` delegates on (design doc
+        2026-12-02 §3): with them present, research_priority takes the
+        event form; without them the v1 expression is untouched.
+
+        Legacy v1 rows publish NONE of the three keys. In particular a
+        v1 row's stored ``expected_hours_to_peak`` must never surface
+        under this name: the v1 priority path reads a missing value as
+        the full 24h window (zero lead credit), and publishing a v1
+        phase-mean under the key would silently re-denominate it.
+        ``(None, None, None)`` when no usable event forecast exists.
+        """
+        row = self._latest_forecast_row(session, asset_id, decision_ts)
+        if row is None:
+            return None, None, None
+        view = view_forecast(row)
+        if view is None or not view.is_event:
+            return None, None, None
+        return view.p_event, view.expected_peak_gain_pct, view.expected_hours_to_peak
 
     def _recidivism_feature(
         self, session: Session, asset_id: int, decision_ts: datetime

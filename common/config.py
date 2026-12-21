@@ -124,8 +124,24 @@ class Settings(BaseSettings):
     ui_refresh_seconds: int = 30
 
     scan_interval_seconds: int = 300
+    # Task 0 coverage gate: the share of forecasted/scored assets whose
+    # forward windows must meet the label density rule
+    # (forecast.labels.forward_evidence_sufficient) for the snapshot
+    # pipeline to be considered healthy. scripts/snapshot_coverage_report.py
+    # exits non-zero below this share.
+    snapshot_coverage_min_pass_share: float = 0.80
     request_timeout_seconds: float = 20.0
     max_request_retries: int = 3
+
+    # Ticket 1 (M1) feature staleness bounds: a market/liquidity snapshot
+    # older than this at decision time is treated as missing rather than
+    # presented as current, and a forecast older than its bound reads as
+    # unknown instead of a frozen probability carried forward forever.
+    feature_market_max_age_seconds: float = 7200.0
+    feature_forecast_max_age_seconds: float = 93600.0
+    # Task 5 net-inflow feature: reserve growth is measured against the
+    # latest liquidity print at or before decision_ts minus this lookback.
+    feature_net_inflow_lookback_hours: float = 1.0
 
     target_chains_csv: str = Field(
         default="solana,base,ethereum",
@@ -279,6 +295,12 @@ class Settings(BaseSettings):
     ntfy_topic: str = ""
     ntfy_timeout_seconds: float = 10.0
     ntfy_backlog_hours: int = 24
+    # Per-scan flush budget: the notifier stage runs inside the synchronous
+    # scan, so its backlog retry must be bounded or a dead endpoint can eat
+    # the scan cadence (2026-12-01: scans stretched to 4.5h on ~30s/push
+    # timeouts against an unreachable endpoint, starving snapshot buckets).
+    ntfy_flush_max_attempts: int = 100
+    ntfy_flush_budget_seconds: float = 60.0
     ntfy_daily_digest_enabled: bool = True
     ntfy_alert_types_csv: str = (
         "ignition_detected,liquidity_withdrawal_warning,syndicate_recidivism,"
@@ -322,6 +344,44 @@ class Settings(BaseSettings):
     # RETENTION_MAX_PARTITIONS_PER_PASS partitions of ARCHIVE_BATCH_SIZE rows,
     # so 10 minutes is generous yet bounded.
     retention_timeout_seconds: float = 600.0
+
+    # features-table retention: prune feature rows the trainer,
+    # validation harness, and live scoring no longer need. The policy is
+    # label-anchored, not an arbitrary day count -- a row is kept only if
+    # it is at a labeled key, in the pending/resolving window for a label
+    # that has not landed yet, or at one of the latest two decision_ts per
+    # asset (drift probe + _changed_features + API latest-per-asset).
+    # See ops/features_retention.py for the full policy.
+    features_retention_enabled: bool = True
+    features_retention_cadence_hours: float = 24.0
+    # Pending window: under event-based labels a point stays unresolved
+    # until its event completes (confirmed peak / collapse) or the 1008h
+    # censoring cap (forecast_event_cap_hours) hits; points younger than
+    # this are kept if an entry price exists so the label seeder can
+    # still label them when their event resolves -- minutes later for a
+    # fast-lane event, weeks later for a slow build.
+    features_retention_pending_hours: float = 1008.0
+    # Resolving window: points older than the pending window but younger
+    # than this, with an entry price AND future prices already inside the
+    # event horizon, are awaiting the daily retrain's label seeder;
+    # 1056h = the 1008h cap plus 48h (two missed-retrain days) of slack.
+    features_retention_resolving_hours: float = 1056.0
+    # Mission horizon: labelable keys (entry price AND forward prices in
+    # the event horizon) younger than this are kept even with no label
+    # row yet. Mission labels resolve only when an episode completes --
+    # under event semantics as late as the 1008h cap -- so this matches
+    # the resolving bound: cap + 48h seeder slack. Pruning these keys
+    # first would destroy the mission training pool before its labels
+    # exist. See Rule 6 in ops/features_retention.py.
+    features_retention_mission_horizon_hours: float = 1056.0
+    # Live paths need the latest N decision_ts per asset (drift probe
+    # samples the latest; scoring._changed_features needs the previous).
+    features_retention_latest_per_asset: int = 2
+    # Safety cap: max rows deleted in one pass (0 = unlimited). The pass
+    # deletes in id-range batches of FEATURES_RETENTION_BATCH_SIZE so it
+    # never holds a long write lock against the live engine.
+    features_retention_max_rows_per_pass: int = 0
+    features_retention_batch_size: int = 20_000
 
     # Shared watchdog ceiling for the other blocking engine phases (seconds).
     # Each phase also owns a per-phase setting so an operator can tune an
@@ -379,7 +439,6 @@ class Settings(BaseSettings):
     # data lake manager: signal scoring, label densification, webhook dispatch
     data_lake_enabled: bool = True
     data_lake_signal_batch_size: int = 500
-    data_lake_dense_label_forward_hours: int = 24
     webhook_enabled: bool = True
     webhook_default_cooldown_seconds: int = 300
     webhook_http_timeout_seconds: float = 10.0
@@ -469,8 +528,23 @@ class Settings(BaseSettings):
     forecast_enabled: bool = True
     forecast_forward_hours: int = 24
     forecast_ignition_threshold: float = 0.20
+    # Entry-gate precondition (spec §3/§10): a newest forecast older than
+    # this is stale — entry_validated reads False with a named reason
+    # instead of evaluating stale rows as if they were current.
+    forecast_max_staleness_hours: float = 6.0
     forecast_collapse_threshold: float = -0.70
     forecast_min_samples: int = 30
+    # Event-based redesign: labels and forecasts resolve on EVENT
+    # COMPLETION (confirmed peak / collapse), not at the end of a fixed
+    # forward window. This is the censoring cap: an event still
+    # unresolved 1008h (6 weeks) after its decision point is censored.
+    # Every consumer that must outlive an open event -- retention
+    # keep-rules, coverage scope, the decision-snapshot stage -- derives
+    # its horizon from this cap, never from forecast_forward_hours.
+    # (Single definition; S18's duplicate was deduped at integration.)
+    forecast_event_cap_hours: int = 1008
+    forecast_event_model_version: str = "gbm-hist-v2-event"
+    forecast_event_min_samples: int = 30
     forecast_train_frequency_hours: int = 24
     forecast_drift_trailing_hours: int = 168
     forecast_drift_min_samples: int = 5
@@ -480,6 +554,86 @@ class Settings(BaseSettings):
     forecast_drift_max_cal_error: float = 0.25
     forecast_drift_precision_fraction: float = 0.6
     forecast_drift_severe_precision: float = 0.2
+
+    # Entry ranking (Task 5): wash-lite adjustment in
+    # scoring/entry_rank.py. When volume_acceleration per unique buyer
+    # exceeds entry_wash_volume_per_buyer, the row's buy_sell_ratio is
+    # pulled toward 1.0 by entry_wash_downweight and the row is flagged.
+    entry_wash_volume_per_buyer: float = 20.0
+    entry_wash_downweight: float = 0.5
+
+    # Social-presence prior (Task 13, spec §3 item 3): a candidate with
+    # Telegram or website presence at first observation gets its
+    # entry rank_sum multiplied by this factor (a prior, never a
+    # standalone signal). Demotion rule: if the contingency
+    # falsification (scripts/social_prior_falsification.py) measures
+    # lift < 2x, this default becomes 1.0 and presence only breaks
+    # exact rank_sum ties in rank_entry_cohort.
+    entry_social_prior_multiplier: float = 1.25
+
+    # Launch bundle-share gate (Task 12c, spec §3 item 4): a cohort
+    # row whose same-block bundled share of launch-window buys reaches
+    # this threshold is flagged on the EntryCandidate (informational
+    # in v1 — the flag never alters the rank). NOT the funding-cluster
+    # share: spec item 4's 40% governs the share of early float held
+    # by wallets sharing a funding source, a different measure whose
+    # build is deferred to its own timeframe. 0.30 here governs
+    # same-block bundle share only; neither number is a typo for the
+    # other.
+    entry_bundle_share_threshold: float = 0.30
+
+    # Harvest labels (Task 7, spec §4/§5): the executable episode.
+    # harvest_theta: the harvest window reaches rows whose executable
+    # value is within this fraction of the executable peak (at the 10%
+    # reference size) while depth holds >= 50% of peak depth.
+    harvest_theta: float = 0.125
+    # Collapse-confirmation: price gives back this share of the peak
+    # price, with no recovery to within
+    # harvest_collapse_recovery_fraction of the peak inside 4h.
+    harvest_collapse_drawdown_fraction: float = 0.50
+    harvest_collapse_recovery_fraction: float = 0.20
+    # Second leg: after a drawdown of this share from the prior EV
+    # peak, a new EV peak above harvest_second_leg_multiple x the
+    # prior peak flags a second leg (kept, never deleted).
+    harvest_second_leg_multiple: float = 1.5
+    harvest_second_leg_drawdown_fraction: float = 0.30
+
+    # Exit-window labels (Task 17, spec §5/§8): at each reference
+    # size's executable peak, exit is feasible only if the pool is
+    # still trading — trailing volume at the peak row at or above
+    # this share of the episode's peak trailing volume — and the
+    # constant-product fill of f * D_peak against the depth there
+    # implies slippage at or under this cap (percent).
+    exit_window_volume_floor_share: float = 0.25
+    exit_window_max_slippage_pct: float = 10.0
+    # Cohort stage (Task 17): the cohort peak hazard at the position's
+    # phase / hours-in-position counts as the exit policy's
+    # structural-confirmation (completion) vote at or above this
+    # hazard; it is a vote alongside failed-retest structure, never
+    # a trigger that fires an exit alone.
+    cohort_hazard_complete_threshold: float = 0.5
+
+    # Exit policy (Task 9, spec §4): the rule-based exit ladder.
+    # Rungs are forward-gain thresholds on entry price; each rung
+    # sells exit_ladder_fraction of the ORIGINAL position, once.
+    exit_ladder_rungs: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0)
+    exit_ladder_fraction: float = 0.25
+    # Pacing cap: one armed tranche's quote value may not exceed
+    # this fraction of current quote depth (spec §4 layer 4: 10-15%).
+    exit_max_depth_fraction: float = 0.125
+    # EV trail: once active (armed, or all rungs hit), a giveback of
+    # this fraction from the peak price exits the runner in full.
+    exit_trail_fraction: float = 0.15
+    # Arming: net-flow ratio at or below this threshold (flow
+    # rollover) together with a unique-buyer stall arms the ladder.
+    exit_nfr_arm_threshold: float = 0.0
+    # Depth-paced tranche sizing. GATE (Task 15, binding): this may
+    # default True only on a recorded depth-lead study PASS (median
+    # depth lead > 0 on live episodes). The live study is UNMEASURED
+    # (no reports/depth-lead-study-* artifact; see STATE.md Task 15),
+    # so it ships False and armed tranches fall back to the ladder's
+    # fixed fractions until the study clears it.
+    exit_pacing_enabled: bool = False
 
     # Model persistence & comparison thresholds
     model_compare_precision_delta: float = 0.05
@@ -517,7 +671,13 @@ class Settings(BaseSettings):
     backtest_autopilot_interval_hours: float = 24.0
     backtest_lookback_days: int = 30
     backtest_autopilot_top_k: int = 10
-    backtest_autopilot_forward_hours: int = 24
+    # Event-based grading cap for the scheduled backtest (was a 24h
+    # forward window): decisions are graded by the event that followed
+    # them over up to six weeks, with unresolved cases censored.
+    # (Renamed from backtest_autopilot_forward_hours by S17; the S02-era
+    # annotation -- bound is the 1008h event censoring cap, not a fixed
+    # 24h forward slice -- follows the new name.)
+    backtest_autopilot_event_cap_hours: int = 1008
     backtest_autopilot_feature_source: str = "sql"
     backtest_drift_precision_margin: float = 0.15  # precision@10 drop vs previous run
     backtest_drift_return_floor: float = -10.0  # median forward return below this = drift
@@ -559,6 +719,11 @@ class Settings(BaseSettings):
 
     # Risk outcome tracking: observation window for evaluating flagged tokens
     risk_outcome_window_hours: float = 48.0
+    # Freshness gate for recording risk outcomes: a token whose last valid
+    # market snapshot is older than this at scoring time gets no outcome
+    # row (it is not a live prediction).  Prevents stale tokens fading to
+    # DEAD inside their window from manufacturing collapse labels (v3).
+    risk_outcome_max_snapshot_age_hours: float = 24.0
     # Price-change thresholds for the unknown-outcome fallback in ensemble
     # feedback: below drop = collapsed-like, above gain = survived-like.
     risk_outcome_price_drop_threshold: float = -0.5  # 50% drop
@@ -776,6 +941,18 @@ class Settings(BaseSettings):
             entries.insert(0, primary)
         return entries
 
+    # ── Ingestion: sub-hourly fast lane (separate from the forecast block) ──
+    # Promoted assets are polled at minute cadence into market_snapshots so
+    # sub-hourly events (45-minute ignitions) are resolvable. See
+    # ingestion/fast_lane.py and docs section 7.
+    fast_lane_enabled: bool = True
+    fast_lane_poll_minutes: int = 5
+    fast_lane_max_assets: int = 100
+    fast_lane_quiet_demote_hours: float = 36.0
+    fast_lane_trigger_gain: float = 0.10
+    fast_lane_trigger_volume_multiple: float = 3.0
+    fast_lane_trigger_p_event: float = 0.5
+
     # ── UNCONFIRMED defaults - needs user approval ──────────────────────
     # These are paper-trading defaults; the human may change them before
     # switching LIVE_TRADING_ENABLED=1.
@@ -811,8 +988,11 @@ class Settings(BaseSettings):
     # Only assets whose latest DexScreener snapshot is inside this window are
     # refresh candidates: older pairs are overwhelmingly dead (40-60% of pairs
     # are gone from DexScreener within days) and refreshing them cannot price
-    # any feature point, since a label needs a snapshot inside the point's
-    # 24h forward window.
+    # any feature point. This is a refresh-economics bound, NOT the label
+    # horizon: under event-based labels a point's forward path can span up
+    # to the 1008h censoring cap, and assets with open events are kept
+    # priced by the forward-window snapshot stage (ingestion/service.py),
+    # not by this discovery refresh.
     dexscreener_refresh_alive_hours: int = 72
     first_buy_swap_tx_limit: int = 8
     first_buy_swap_cache_seconds: float = 300.0

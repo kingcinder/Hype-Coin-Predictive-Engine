@@ -127,6 +127,108 @@ def test_hazard_model_estimates_time_to_collapse() -> None:
     assert len(fit.curve) == FORWARD_HOURS + 1
 
 
+EVENT_CAP_HOURS = 72
+
+
+def _event_engine(cap_hours: int = EVENT_CAP_HOURS) -> ForecastEngine:
+    engine = ForecastEngine()
+    engine.settings = engine.settings.model_copy(update={"forecast_event_cap_hours": cap_hours})
+    return engine
+
+
+def test_event_cap_hazard_fits_use_event_times_beyond_legacy_window(session) -> None:
+    """S08: the hazard fits are parameterized by the event cap (1008h in
+    production; 72h here), not by the retired 24h forward window. A peak at
+    hour 30 and a trough at hour 41 — both invisible inside 24h — must be
+    measured at their true times, censored samples must be censored at the
+    cap, and the survival curves must span the full cap (on S07's tiered
+    bins: 33 edges at a 72h cap — hourly to 24h, then 6-hourly)."""
+    peak_prices = [1.0] * 73
+    peak_prices[30] = 3.0
+    crash_prices = [1.0] * 41 + [0.2] * 32
+    peak = _seed_arc(session, symbol="EVPEAK", prices=peak_prices)
+    crash = _seed_arc(session, symbol="EVCRASH", prices=crash_prices)
+    flat = _seed_arc(session, symbol="EVFLAT", prices=[1.0] * 73)
+    session.commit()
+
+    engine = _event_engine()
+    samples = [
+        Sample(asset_id=peak.id, ts=T0, features={}, y_ignition=1, y_collapse=0),
+        Sample(asset_id=crash.id, ts=T0, features={}, y_ignition=0, y_collapse=1),
+        Sample(asset_id=flat.id, ts=T0, features={}, y_ignition=0, y_collapse=0),
+    ]
+
+    assert engine._peak_hours(session, peak.id, T0) == 30.0
+    assert engine._trough_hours(session, crash.id, T0) == 41.0
+
+    peak_fit = engine._fit_peak_hazard(session, samples)
+    assert peak_fit.event_count == 1
+    assert peak_fit.at_risk_count == 3
+    # S07 tiered binning at a 72h cap: 25 hourly edges (0-24h) + 8
+    # six-hourly edges (30-72h) = 33 curve points spanning the cap.
+    assert len(peak_fit.curve) == len(peak_fit.bin_edges) == 33
+    assert peak_fit.bin_edges[-1] == EVENT_CAP_HOURS
+    # 1 event in 3 at risk at hour 30: KM survival 1.0 to the 30h edge,
+    # then 2/3; restricted mean (trapezoidal) = 24 + 5 + 28 = 57.0.
+    assert peak_fit.mean_time_to_peak == pytest.approx(57.0, abs=0.01)
+
+    collapse_fit = engine._fit_hazard(session, samples)
+    assert collapse_fit.event_count == 1
+    assert collapse_fit.at_risk_count == 3
+    assert len(collapse_fit.curve) == len(collapse_fit.bin_edges) == 33
+    assert collapse_fit.bin_edges[-1] == EVENT_CAP_HOURS
+    # Event at hour 41 lands in the [36, 42) bin: survival 1.0 to the
+    # 42h edge, then 2/3; restricted mean = 36 + 5 + 20 = 61.0.
+    assert collapse_fit.mean_time_to_collapse == pytest.approx(61.0, abs=0.01)
+
+
+def test_event_cap_phase_conditioned_peak_hazards_preserved(session) -> None:
+    """S08: phase-conditioned fits survive the re-parameterization — each
+    lifecycle-phase bucket gets its own cap-length curve, with the fast
+    phase's mean time-to-peak far below the slow phase's."""
+    fast_prices = [1.0, 1.0, 3.0] + [1.2] * 70
+    slow_prices = [1.0] * 60 + [3.0] + [1.2] * 12
+    fast = _seed_arc(session, symbol="EVFAST", prices=fast_prices)
+    slow = _seed_arc(session, symbol="EVSLOW", prices=slow_prices)
+    session.commit()
+
+    engine = _event_engine()
+    samples = [
+        Sample(
+            asset_id=fast.id,
+            ts=T0,
+            features={"lifecycle_phase": 1.0},
+            y_ignition=1,
+            y_collapse=0,
+        ),
+        Sample(
+            asset_id=slow.id,
+            ts=T0,
+            features={"lifecycle_phase": 0.0},
+            y_ignition=1,
+            y_collapse=0,
+        ),
+    ]
+
+    fits = engine._fit_phase_peak_hazards(session, samples)
+    assert set(fits) == {"ignition", "seeding"}
+    for fit in fits.values():
+        assert fit.event_count == 1
+        # S07 tiered bins at a 72h cap: 33 edges (see the fits test above).
+        assert len(fit.curve) == len(fit.bin_edges) == 33
+    # Single-sample buckets under S07's restricted-mean (trapezoidal)
+    # estimator: the ignition event at hour 2 drops survival at the 2h
+    # edge (mean 1.5); the seeding event at hour 60 drops it at the 60h
+    # edge of a 6h-wide bin (mean 54 + 3 = 57.0).
+    assert fits["ignition"].mean_time_to_peak == pytest.approx(1.5)
+    assert fits["seeding"].mean_time_to_peak == pytest.approx(57.0)
+
+    collapse_fits = engine._fit_phase_hazards(session, samples)
+    assert set(collapse_fits) == {"ignition", "seeding"}
+    for fit in collapse_fits.values():
+        assert len(fit.curve) == 0 or len(fit.curve) == len(fit.bin_edges) == 33
+
+
 def test_forecast_engine_trains_and_predicts_collapse(session) -> None:
     # 97 hourly feature/label points: the honest 24h purge keeps only test rows
     # at ts >= train[-1].ts + 24h, which needs a history spanning ~80h. Two
@@ -208,6 +310,17 @@ def _drift_sample(asset_id: int, ts: datetime) -> Sample:
     return Sample(asset_id=asset_id, ts=ts, features={}, y_ignition=0, y_collapse=0)
 
 
+def _cadence_step(engine: ForecastEngine) -> timedelta:
+    """One retrain cadence, from the engine's own settings.
+
+    Drift fixtures space baseline samples one cadence apart; the
+    spacing follows ``forecast_train_frequency_hours`` instead of a
+    hardcoded 24h so the fixtures keep their meaning when the cadence
+    changes (S20 horizon sweep).
+    """
+    return timedelta(hours=engine.settings.forecast_train_frequency_hours)
+
+
 def _drift_engine() -> ForecastEngine:
     engine = ForecastEngine()
     engine.settings.forecast_drift_min_samples = 5
@@ -229,7 +342,7 @@ def test_drift_ok_when_performance_holds(session) -> None:
     probs = [0.95, 0.92, 0.9, 0.88] + [0.1] * 8
     labels = [1, 1, 1, 1] + [0] * 8
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24 * index))
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(engine) * index)
         for index in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=12 * index)) for index in range(12)]
@@ -252,7 +365,7 @@ def test_drift_detects_trailing_performance_loss(session) -> None:
     trailing_probs = [0.9, 0.85, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2, 0.15, 0.08, 0.07]
     trailing_labels = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24 * index))
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(engine) * index)
         for index in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=12 * index)) for index in range(12)]
@@ -275,7 +388,7 @@ def test_drift_insufficient_trailing_samples(session) -> None:
     decision = datetime(2026, 5, 10, 0, tzinfo=UTC)
     cutoff = decision - timedelta(hours=168)
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24)) for _ in range(12)
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(engine)) for _ in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=1)) for _ in range(3)]
     result = engine._assess_drift(
@@ -294,7 +407,7 @@ def test_drift_persists_metrics_with_run(session) -> None:
     decision = datetime(2026, 5, 10, 0, tzinfo=UTC)
     cutoff = decision - timedelta(hours=168)
     baseline = [
-        _drift_sample(1, cutoff - timedelta(hours=1) - timedelta(hours=24 * index))
+        _drift_sample(1, cutoff - timedelta(hours=1) - _cadence_step(seed) * index)
         for index in range(12)
     ]
     trailing = [_drift_sample(2, decision - timedelta(hours=12 * index)) for index in range(12)]
@@ -310,9 +423,14 @@ def test_drift_persists_metrics_with_run(session) -> None:
 
 
 def test_forecast_training_cadence_uses_persisted_run(session) -> None:
+    # The cadence is a named test parameter, and the run's age is
+    # derived from it (one hour short of the cadence), so the test's
+    # meaning — not yet due, then due one hour later — does not
+    # hardcode a 23h/24h pair (S20 horizon sweep).
+    frequency_hours = 24
     settings = Settings(
         forecast_enabled=True,
-        forecast_train_frequency_hours=24,
+        forecast_train_frequency_hours=frequency_hours,
         forecast_model_version="cadence-test-v1",
     )
     now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
@@ -320,9 +438,9 @@ def test_forecast_training_cadence_uses_persisted_run(session) -> None:
 
     session.add(
         models.BacktestRun(
-            started_at=now - timedelta(hours=23),
+            started_at=now - timedelta(hours=frequency_hours - 1),
             cutoff_start=now - timedelta(days=2),
-            cutoff_end=now - timedelta(hours=23),
+            cutoff_end=now - timedelta(hours=frequency_hours - 1),
             config_json={},
             model_version="cadence-test-v1",
             status="completed",
@@ -620,10 +738,13 @@ def _split_samples(hours: int) -> list[Sample]:
 
 
 def test_training_split_purge_has_no_fallback() -> None:
-    """H21: when the 24h purge removes every test row, _training_split returns
-    None instead of silently restoring the unpurged (leaking) test rows."""
+    """H21: when the forward-horizon purge removes every test row,
+    _training_split returns None instead of silently restoring the
+    unpurged (leaking) test rows."""
     engine = ForecastEngine()
-    # 25 hourly samples: train ends at hour 17, purge needs ts >= 41.
+    # 25 hourly samples: train ends at hour 17, and the embargo (one
+    # forward horizon past the last train row) pushes the first
+    # survivable test ts beyond the end of the series.
     assert engine._training_split(_split_samples(25)) is None
 
 
@@ -634,11 +755,274 @@ def test_training_split_keeps_purged_test_rows() -> None:
     assert split is not None
     train, test = split
     assert len(train) == 70
-    # Every kept test row sits a full forward horizon past the last train row.
-    assert all(s.ts >= train[-1].ts + timedelta(hours=24) for s in test)
+    # Every kept test row sits a full forward horizon past the last
+    # train row. The span comes from the engine's settings, never a
+    # hardcoded denomination: under event-based labels the embargo
+    # becomes each train sample's actual event span (audit §3) and
+    # this assertion must be re-derived with it — what it must never
+    # do is pin a window the production split no longer uses.
+    forward = timedelta(hours=engine.settings.forecast_forward_hours)
+    assert all(s.ts >= train[-1].ts + forward for s in test)
     assert test
     # And the embargoed rows are genuinely excluded from both sides.
     assert len(train) + len(test) < 100
+
+
+def _spanned_sample(
+    asset_id: int,
+    *,
+    at: timedelta,
+    span: timedelta | None,
+    y_ignition: int = 1,
+    y_collapse: int = 0,
+) -> Sample:
+    """A sample whose event span ends ``span`` after its decision point.
+
+    ``span=None`` leaves ``event_end`` unset: the split must fall back to
+    the legacy fixed-window embargo for such samples.
+    """
+    ts = T0 + at
+    return Sample(
+        asset_id=asset_id,
+        ts=ts,
+        features={},
+        y_ignition=y_ignition,
+        y_collapse=y_collapse,
+        event_end=ts + span if span is not None else None,
+    )
+
+
+def _slow_embargo_samples(*, spanned: bool) -> list[Sample]:
+    """Asset 1's train side holds one event that takes 3 weeks to resolve.
+
+    Layout (18 samples, 70% cut at 12): asset 2 fills hours 0-9, asset 1's
+    slow sample sits at hour 10 with fast samples at hours 11-14, and the
+    probes are asset 1 at hours 100 / 400 / 600. Under the legacy 24h
+    embargo every probe survives (the newest asset-1 train row is hour
+    11); under the span-derived embargo the hour-10 sample's span ends at
+    hour 514, so only the hour-600 probe is decontaminated.
+    """
+    samples = [_spanned_sample(2, at=timedelta(hours=hour), span=None) for hour in range(10)]
+    samples.append(
+        _spanned_sample(
+            1,
+            at=timedelta(hours=10),
+            span=timedelta(hours=504) if spanned else None,
+        )
+    )
+    samples.extend(
+        _spanned_sample(
+            1,
+            at=timedelta(hours=hour),
+            span=timedelta(hours=1) if spanned else None,
+        )
+        for hour in (11, 12, 13, 14)
+    )
+    samples.extend(
+        _spanned_sample(1, at=timedelta(hours=hour), span=None) for hour in (100, 400, 600)
+    )
+    return samples
+
+
+def test_training_split_slow_train_span_embargoes_for_its_full_span() -> None:
+    """A slow-event train sample embargoes until its event resolves —
+    3 weeks, not the flat 24h window."""
+    engine = ForecastEngine()
+    split = engine._training_split(_slow_embargo_samples(spanned=True))
+    assert split is not None
+    train, test = split
+    assert any(s.ts == T0 + timedelta(hours=10) for s in train)
+    # Only the probe past the slow span's end (hour 514) survives.
+    assert [s.ts for s in test] == [T0 + timedelta(hours=600)]
+    # Contrast: strip the spans and the SAME layout leaks — the hour-100
+    # and hour-400 probes sit inside the slow event's resolution span yet
+    # the legacy 24h embargo keeps them. The span, not the clock, did it.
+    legacy = engine._training_split(_slow_embargo_samples(spanned=False))
+    assert legacy is not None
+    _, legacy_test = legacy
+    assert T0 + timedelta(hours=100) in [s.ts for s in legacy_test]
+    assert T0 + timedelta(hours=400) in [s.ts for s in legacy_test]
+
+
+def test_training_split_fast_train_span_does_not_purge_weeks() -> None:
+    """A 45-minute train event embargoes for 45 minutes: a same-asset
+    test sample 2h later survives, where any flat window (24h or the
+    1008h cap) would purge it."""
+    engine = ForecastEngine()
+
+    def build(*, spanned: bool) -> list[Sample]:
+        samples = [
+            _spanned_sample(
+                1,
+                at=timedelta(minutes=0),
+                span=timedelta(minutes=45) if spanned else None,
+            )
+        ]
+        samples.extend(
+            _spanned_sample(2, at=timedelta(minutes=minute), span=None) for minute in range(1, 70)
+        )
+        samples.append(_spanned_sample(1, at=timedelta(minutes=120), span=None))
+        samples.extend(
+            _spanned_sample(3, at=timedelta(minutes=minute), span=None)
+            for minute in range(121, 150)
+        )
+        return samples
+
+    split = engine._training_split(build(spanned=True))
+    assert split is not None
+    _, test = split
+    # The probe 2h after the fast event survives, alongside every
+    # never-trained asset-3 row: nothing was over-purged.
+    assert len(test) == 30
+    assert T0 + timedelta(minutes=120) in [s.ts for s in test]
+    # Contrast: without the span, the flat 24h fallback purges the probe.
+    legacy = engine._training_split(build(spanned=False))
+    assert legacy is not None
+    _, legacy_test = legacy
+    assert len(legacy_test) == 29
+    assert T0 + timedelta(minutes=120) not in [s.ts for s in legacy_test]
+
+
+def test_training_split_fast_span_still_embargoes_inside_the_span() -> None:
+    """Short span, real embargo: a test sample 30 minutes after a
+    45-minute train event is still inside its span and is purged."""
+    engine = ForecastEngine()
+    samples = [_spanned_sample(1, at=timedelta(minutes=0), span=timedelta(minutes=45))]
+    samples.extend(
+        _spanned_sample(2, at=timedelta(minutes=minute), span=None) for minute in range(1, 30)
+    )
+    samples.append(_spanned_sample(1, at=timedelta(minutes=30), span=None))
+    samples.extend(
+        _spanned_sample(3, at=timedelta(minutes=minute), span=None) for minute in range(31, 42)
+    )
+    split = engine._training_split(samples)
+    assert split is not None
+    _, test = split
+    assert T0 + timedelta(minutes=30) not in [s.ts for s in test]
+    assert len(test) == 11
+    assert all(s.asset_id == 3 for s in test)
+
+
+def _sample_span(sample: Sample) -> tuple[datetime, datetime]:
+    """Independent span reconstruction for the leakage property check."""
+    end = (
+        sample.event_end
+        if sample.event_end is not None
+        else sample.ts + timedelta(hours=FORWARD_HOURS)
+    )
+    return sample.ts, end
+
+
+def test_training_split_mixed_spans_no_overlap_leakage() -> None:
+    """Mixed synthetic set — slow, fast, and legacy (span-less) train
+    samples across assets: no surviving test sample's span overlaps any
+    same-asset train span, and each probe's fate matches its own asset's
+    train span, not a global constant."""
+    engine = ForecastEngine()
+    samples = [
+        _spanned_sample(1, at=timedelta(hours=0), span=timedelta(hours=504)),
+        _spanned_sample(2, at=timedelta(hours=0), span=timedelta(minutes=45)),
+        _spanned_sample(3, at=timedelta(hours=0), span=None),
+    ]
+    samples.extend(_spanned_sample(4, at=timedelta(hours=hour), span=None) for hour in range(60))
+    samples.extend(
+        [
+            _spanned_sample(1, at=timedelta(hours=100), span=None),
+            _spanned_sample(1, at=timedelta(hours=600), span=None),
+            _spanned_sample(2, at=timedelta(hours=100), span=None),
+            _spanned_sample(3, at=timedelta(hours=100), span=None),
+        ]
+    )
+    split = engine._training_split(samples)
+    assert split is not None
+    train, test = split
+    # Per-probe fates: inside the slow span -> purged; past the slow,
+    # fast, and legacy spans respectively -> kept.
+    assert {(s.asset_id, s.ts) for s in test if s.asset_id in (1, 2, 3)} == {
+        (1, T0 + timedelta(hours=600)),
+        (2, T0 + timedelta(hours=100)),
+        (3, T0 + timedelta(hours=100)),
+    }
+    # The property itself, checked independently of the split's internals:
+    # no test span overlaps any same-asset train span.
+    for train_sample in train:
+        train_start, train_end = _sample_span(train_sample)
+        for test_sample in test:
+            if test_sample.asset_id != train_sample.asset_id:
+                continue
+            test_start, test_end = _sample_span(test_sample)
+            assert not (train_start < test_end and test_start < train_end), (
+                f"span leakage: train {train_sample} overlaps test {test_sample}"
+            )
+
+
+def _seed_collection_labels(session, asset: models.Asset, *, ignition: str, collapse: str) -> None:
+    """One decision point at T0 with its binary + resolution labels."""
+    rows = [
+        ("ignition", ignition),
+        ("collapse", collapse),
+        ("hours_to_peak", "300.000000"),
+        ("hours_to_trough", "504.000000"),
+    ]
+    for label_type, label_value in rows:
+        session.add(
+            models.Label(
+                asset_id=asset.id,
+                ts=T0,
+                observed_at=T0 + timedelta(hours=1),
+                label_type=label_type,
+                label_value=label_value,
+                label_source="forecast:test",
+            )
+        )
+    session.commit()
+
+
+def _seed_collection_asset(session) -> models.Asset:
+    chain, _source = seed_reference(session)
+    asset = upsert_asset(
+        session,
+        chain_id=chain.id,
+        address="AddrSpan111111111111111111111111111111111111",
+        symbol="SPAN",
+        name="SPAN",
+        first_seen_at=T0,
+    )
+    upsert_feature(
+        session,
+        asset_id=asset.id,
+        decision_ts=T0,
+        feature_name="volatility",
+        feature_value=1.0,
+        source_count=1,
+        freshness_score=1.0,
+        missing_flag=False,
+    )
+    session.commit()
+    return asset
+
+
+def test_collect_samples_event_end_from_resolution_labels(session) -> None:
+    """A fired event's span ends at the later of peak / trough resolution
+    (here the trough, 504h — three weeks past the decision point)."""
+    asset = _seed_collection_asset(session)
+    _seed_collection_labels(session, asset, ignition="1", collapse="1")
+    engine = ForecastEngine()
+    samples = engine._collect_samples(session, decision_ts=T0 + timedelta(hours=600))
+    assert len(samples) == 1
+    assert samples[0].event_end == T0 + timedelta(hours=504)
+
+
+def test_collect_samples_negative_event_end_is_censoring_time(session) -> None:
+    """A negative sample is NOT resolved at its (early) peak/trough
+    extremes: 'nothing happened' is only determined when observation
+    ends, so its span runs to the full forward window."""
+    asset = _seed_collection_asset(session)
+    _seed_collection_labels(session, asset, ignition="0", collapse="0")
+    engine = ForecastEngine()
+    samples = engine._collect_samples(session, decision_ts=T0 + timedelta(hours=600))
+    assert len(samples) == 1
+    assert samples[0].event_end == T0 + timedelta(hours=FORWARD_HOURS)
 
 
 def _multi_asset_samples(spec: dict[int, list[int]]) -> list[Sample]:

@@ -15,7 +15,7 @@ from common.logging import get_logger
 from common.time import ensure_utc, floor_to_hour, utc_now
 from common.urls import redact_url
 from fingerprint.engine import FingerprintEngine
-from forecast.engine import run_forecast_if_due
+from forecast.engine import run_forecast_cycle
 from ingestion.birdeye_client import BirdeyeClient
 from ingestion.contract_analyzer import ContractAnalysis, analyze_contract
 from ingestion.data_quality import check_market_snapshots
@@ -46,6 +46,7 @@ from ingestion.source_clients import (
     EVMHolderClient,
     GeckoTerminalClient,
     SolanaRpcClient,
+    StaticWebsiteClient,
     get_rpc_url,
     probe_rpc_endpoint,
 )
@@ -245,6 +246,12 @@ class IngestionService:
             tier="venue",
             base_url="https://public-api.birdeye.so",
         )
+        # _probe_asset_websites looks this source up by name; the live DB
+        # got the row from storage/seed.py, but ensure_reference_data is
+        # what a fresh DB actually runs before a scan.
+        get_or_create_source(
+            session, name="website_probe", source_type="website", tier="official", base_url=None
+        )
         for name, source_type in [
             ("reddit_public", "social"),
             ("youtube_rss", "social"),
@@ -298,6 +305,7 @@ class IngestionService:
         result: dict[str, Any] = {
             "pairs": 0,
             "dexscreener_refresh_pairs": 0,
+            "decision_snapshots": 0,
             "profiles": 0,
             "scores": 0,
             "ignition_events": 0,
@@ -308,6 +316,8 @@ class IngestionService:
         try:
             decision_ts = utc_now()
             result["profiles"] = self._ingest_dexscreener_profiles(session)
+            self._commit_stage(session, stop)
+            result["website_probes"] = self._probe_asset_websites(session)
             self._commit_stage(session, stop)
             result["pairs"] += self._ingest_dexscreener_boosts(session)
             result["pairs"] += self._ingest_geckoterminal_new_pools(session)
@@ -339,11 +349,24 @@ class IngestionService:
             self._commit_stage(session, stop)
             result["lifecycle"] = run_lifecycle(session, decision_ts=decision_ts)
             self._commit_stage(session, stop)
-            forecast_result = run_forecast_if_due(session, decision_ts=decision_ts)
+            forecast_result = run_forecast_cycle(session, decision_ts=decision_ts)
             result["forecasts"] = forecast_result.get("forecasts", 0)
             self._commit_stage(session, stop)
             scores = score_current_assets(session, decision_ts=decision_ts)
             result["scores"] = len(scores)
+            self._commit_stage(session, stop)
+            # Task 0: this cycle's forecasts/scores opened forward windows;
+            # guarantee the snapshotted cadence those windows are graded on.
+            result["decision_snapshots"] = self._snapshot_decision_assets(session)
+            self._commit_stage(session, stop)
+            # ── Sub-hourly fast lane: failure-isolated additive pass ─────
+            try:
+                from ingestion.fast_lane import run_fast_lane_pass
+
+                result["fast_lane"] = run_fast_lane_pass(session)
+            except Exception as fl_exc:  # noqa: BLE001
+                log.debug("fast_lane_failed", error=str(fl_exc))
+                result["fast_lane"] = {"error": str(fl_exc)}
             self._commit_stage(session, stop)
             # ── Risk calibration: learn from historical outcomes ─────────
             try:
@@ -484,6 +507,7 @@ class IngestionService:
                     "pair_id": s.pair_id,
                     "price_usd": s.price_usd,
                     "ts": s.ts,
+                    "observed_at": s.observed_at,
                     "source_id": s.source_id,
                     "volume_usd": s.volume_usd,
                 }
@@ -782,7 +806,7 @@ class IngestionService:
                 token_address = item.get("tokenAddress")
                 if not chain or not token_address:
                     continue
-                website_url, github_url = extract_profile_links(item)
+                links = extract_profile_links(item)
                 upsert_asset(
                     session,
                     chain_id=chain.id,
@@ -790,8 +814,8 @@ class IngestionService:
                     symbol=str(item.get("symbol") or "UNKNOWN"),
                     name=item.get("description"),
                     first_seen_at=observed_at,
-                    website_url=website_url,
-                    github_url=github_url,
+                    website_url=links.website_url,
+                    github_url=links.github_url,
                 )
                 count += 1
             record_health(
@@ -812,6 +836,52 @@ class IngestionService:
         finally:
             client.close()
         return count
+
+    def _probe_asset_websites(self, session: Session) -> int:
+        """Probe known asset websites; store results as website_probe evidence.
+
+        The ``website_probe`` source row and ``StaticWebsiteClient`` both
+        existed since the seed was written, but nothing ever called the
+        client, so the source never produced a row or a health entry. The
+        probe set is the most recently discovered asset websites, bounded
+        per scan; results land as one raw-evidence payload per scan.
+        """
+        source = self._source(session, "website_probe")
+        # End the profiles stage's transaction before any network I/O: the
+        # probes below are HTTP calls and must not hold SQLite's write lock.
+        session.commit()
+        urls = [
+            url
+            for url in session.scalars(
+                select(models.Asset.website_url)
+                .where(models.Asset.website_url.isnot(None))
+                .group_by(models.Asset.website_url)
+                .order_by(func.max(models.Asset.first_seen_at).desc())
+                .limit(25)
+            ).all()
+            if url
+        ]
+        if not urls:
+            return 0
+        client = StaticWebsiteClient()
+        try:
+            probes = [client.probe(url) for url in urls]
+        finally:
+            client.close()
+        ok_count = sum(1 for probe in probes if probe.get("ok"))
+        store_raw_evidence(
+            session,
+            source=source,
+            payload={"probes": probes},
+            observed_at=utc_now(),
+        )
+        record_health(
+            session,
+            component="source:website_probe",
+            state="ok",
+            message=f"{ok_count}/{len(probes)} websites reachable",
+        )
+        return len(probes)
 
     def _ingest_dexscreener_boosts(self, session: Session) -> int:
         source = self._source(session, "dexscreener")
@@ -941,6 +1011,109 @@ class IngestionService:
                 error_count=1,
             )
             log.warning("dexscreener_refresh_failed", error=redact_url(str(exc)))
+        finally:
+            client.close()
+        return count
+
+    def _snapshot_decision_assets(self, session: Session) -> int:
+        """Snapshot every asset whose forecast/score event is still open.
+
+        Task 0 precondition: the label density rule needs snapshots across
+        a decision point's whole forward path — but pair discovery and the
+        refresh rotation (which requires a prior snapshot and revisits an
+        asset once a day) never guaranteed that cadence to the
+        forecasted/scored set, so decision points accrued without forward
+        observations. This stage closes the gap: every asset with a
+        forecast or score inside the last ``forecast_event_cap_hours``
+        (1008h, the event censoring cap) is re-fetched through the
+        existing DexScreener pair path (``_store_dexscreener_pair`` ->
+        ``insert_market_snapshot_once``) whenever its latest snapshot
+        predates the current hour bucket. Under event-based labels an
+        event stays open until it completes or the cap hits, so the
+        selection window is the cap, not the retired 24h forward window:
+        a slow build decided five weeks ago still gets its hourly
+        snapshot today. Snapshots are hourly buckets, so the stage costs
+        at most one token-pairs call per open-event asset per hour while
+        guaranteeing an hourly cadence across the open event (~1008
+        snapshots over a full-length event). The decided set is up to six
+        weeks of forecasts/scores — a materially bigger collection
+        commitment than the 24h window carried. Stalest assets go first.
+        """
+        settings = self.settings
+        source = self._source(session, "dexscreener")
+        now = utc_now()
+        window_start = now - timedelta(hours=settings.forecast_event_cap_hours)
+        hour_start = floor_to_hour(now)
+        last_snap = (
+            select(func.max(models.MarketSnapshot.ts))
+            .join(models.Pair, models.Pair.id == models.MarketSnapshot.pair_id)
+            .where(models.Pair.base_asset_id == models.Asset.id)
+            .where(models.MarketSnapshot.source_id == source.id)
+            .correlate(models.Asset)
+            .scalar_subquery()
+        )
+        decided = (
+            select(models.Forecast.asset_id)
+            .where(
+                models.Forecast.decision_ts >= window_start,
+                models.Forecast.decision_ts <= now,
+            )
+            .union(
+                select(models.Score.asset_id).where(
+                    models.Score.decision_ts >= window_start,
+                    models.Score.decision_ts <= now,
+                )
+            )
+            .subquery()
+        )
+        rows = session.execute(
+            select(
+                models.Asset.id,
+                models.Chain.slug,
+                models.Asset.address,
+                last_snap.label("last_snap"),
+            )
+            .join(models.Chain, models.Chain.id == models.Asset.chain_id)
+            .join(models.Pair, models.Pair.base_asset_id == models.Asset.id)
+            .join(decided, decided.c.asset_id == models.Asset.id)
+            .where(models.Chain.slug.in_(settings.target_chains))
+            .where(or_(last_snap == None, last_snap < hour_start))  # noqa: E711
+            .group_by(models.Asset.id)
+            .order_by(last_snap.asc())
+        ).all()
+        count = 0
+        client = DexScreenerClient()
+        try:
+            for _asset_id, chain_slug, token_address, _last_snap in rows:
+                try:
+                    pair_payloads = client.token_pairs(chain_slug, token_address)
+                except Exception as exc:  # noqa: BLE001 - one dead token must not stall the stage
+                    log.warning(
+                        "decision_snapshot_token_failed",
+                        error=redact_url(str(exc)),
+                    )
+                    continue
+                for pair_payload in pair_payloads:
+                    if self._store_dexscreener_pair(session, source, pair_payload):
+                        count += 1
+                # Per-asset commit: the next token_pairs() call is network
+                # I/O and must not hold the write lock across it.
+                session.commit()
+            record_health(
+                session,
+                component="source:decision_snapshots",
+                state="ok",
+                message=f"{count} pairs from {len(rows)} assets",
+            )
+        except Exception as exc:  # noqa: BLE001
+            record_health(
+                session,
+                component="source:decision_snapshots",
+                state="red",
+                message=redact_url(str(exc)),
+                error_count=1,
+            )
+            log.warning("decision_snapshots_failed", error=redact_url(str(exc)))
         finally:
             client.close()
         return count

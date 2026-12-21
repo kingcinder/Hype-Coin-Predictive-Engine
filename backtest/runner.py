@@ -30,12 +30,20 @@ _FORECAST_METRIC_NAMES = (
 )
 
 
+# Event-based grading cap: a backtested decision is graded by the event
+# that followed it, observed for up to six weeks. The cap is a censoring
+# boundary, not a window — a case whose event has not resolved by the cap
+# (or by the end of the available data) is reported as censored, never
+# graded as a loss. Mirrors the label layer's event cap (1008 h).
+DEFAULT_EVENT_CAP_HOURS = 1008
+
+
 @dataclass(frozen=True)
 class BacktestConfig:
     start: datetime
     end: datetime
     top_k: int = 10
-    forward_hours: int = 24
+    event_cap_hours: int = DEFAULT_EVENT_CAP_HOURS
     min_forward_return_pct: float = 20.0
     collapse_return_pct: float = -70.0
     feature_source: str = "sql"  # "sql" (live tables) or "lake" (archived lake replay)
@@ -196,15 +204,6 @@ def _future_rows(
     ]
 
 
-def _future_prices(
-    session: Session, *, asset_id: int, start_ts: datetime, end_ts: datetime
-) -> list[float]:
-    return [
-        price
-        for _, price in _future_rows(session, asset_id=asset_id, start_ts=start_ts, end_ts=end_ts)
-    ]
-
-
 def _lead_time_minutes(
     rows: list[tuple[datetime, float]], decision_ts: datetime, entry: float, target_pct: float
 ) -> float | None:
@@ -214,6 +213,135 @@ def _lead_time_minutes(
         if (target_pct >= 0 and price >= threshold) or (target_pct < 0 and price <= threshold):
             return max(0.0, (ts - decision_ts).total_seconds() / 60.0)
     return None
+
+
+# A crossing of the peak-confirmation drawdown only confirms the peak when
+# the price does not recover to within the recovery fraction of the peak
+# inside this window. Mirrors forecast.harvest._COLLAPSE_RECOVERY_WINDOW.
+_PEAK_RECOVERY_WINDOW = timedelta(hours=4)
+
+
+@dataclass(frozen=True)
+class EventOutcome:
+    """Event-based grade for one backtested decision.
+
+    ``resolved`` is False for a censored case: the forward path ended (data
+    end or the event cap) while the event was still unresolved. Censored
+    cases carry no outcome numbers — grading them as losses would teach
+    the same lie the legacy 24h window taught about slow events.
+    """
+
+    resolved: bool
+    censored_reason: str | None  # "no_forward_data" | "cap_unresolved" | "window_not_elapsed"
+    peak_gain_pct: float | None
+    time_to_peak_hours: float | None
+    post_peak_drawdown_pct: float | None  # min return vs the PEAK price after the peak
+    collapse: bool
+    win: bool
+
+
+def _peak_confirmed(rows: list[tuple[datetime, float]], peak_price: float, settings) -> bool:
+    """Mirror of forecast.harvest._collapse_confirmed on (ts, price) rows:
+    the first >= drawdown-fraction fall from the peak whose following 4h
+    hold no recovery to within the recovery fraction of the peak."""
+    peak_index = next(i for i, (_, price) in enumerate(rows) if price == peak_price)
+    cross_line = peak_price * (1.0 - settings.harvest_collapse_drawdown_fraction)
+    recovery_line = peak_price * (1.0 - settings.harvest_collapse_recovery_fraction)
+    for i in range(peak_index, len(rows)):
+        ts, price = rows[i]
+        if price > cross_line:
+            continue
+        recovered = any(
+            later_price >= recovery_line
+            for later_ts, later_price in rows[i + 1 :]
+            if later_ts <= ts + _PEAK_RECOVERY_WINDOW
+        )
+        if not recovered:
+            return True
+    return False
+
+
+def grade_event_outcome(
+    rows: list[tuple[datetime, float]],
+    *,
+    decision_ts: datetime,
+    entry: float,
+    cap_end: datetime,
+    data_end: datetime | None,
+    settings,
+    win_threshold_pct: float,
+    collapse_threshold_pct: float,
+) -> EventOutcome:
+    """Grade one decision by the event that followed it.
+
+    The evidence-density predicate is imported at the call site, not at
+    module level: forecast.labels imports point_in_time_market_rows from
+    this module, so a top-level import of forecast.labels here would be
+    a circular import.
+
+    Resolution follows the label layer's event contract: a case resolves
+    when (a) a qualifying peak (forward max gain >= the ignition
+    threshold) is confirmed by the harvest give-back rule, or (b) the full
+    cap elapses with sufficient forward evidence and no qualifying event
+    occurred. Anything else — data ending mid-event, or the cap arriving
+    while a qualifying rise is still unconfirmed — is censored.
+    """
+    from forecast.labels import forward_evidence_sufficient
+
+    ignition_pct = settings.forecast_ignition_threshold * 100.0
+    if not rows:
+        return EventOutcome(False, "no_forward_data", None, None, None, False, False)
+    peak_ts, peak_price = max(rows, key=lambda row: row[1])
+    # max() keeps the first maximal row, so ties break to the earliest peak.
+    peak_gain_pct = (peak_price / entry - 1.0) * 100.0
+    time_to_peak_hours = (peak_ts - decision_ts).total_seconds() / 3600.0
+    peak_index = next(i for i, (ts, _) in enumerate(rows) if ts == peak_ts)
+    post_peak_drawdown_pct = (
+        min(price for _, price in rows[peak_index:]) / peak_price - 1.0
+    ) * 100.0
+    min_return_pct = (min(price for _, price in rows) / entry - 1.0) * 100.0
+    collapse = min_return_pct <= collapse_threshold_pct
+    win = peak_gain_pct >= win_threshold_pct
+
+    if peak_gain_pct >= ignition_pct and _peak_confirmed(rows, peak_price, settings):
+        return EventOutcome(
+            True, None, peak_gain_pct, time_to_peak_hours, post_peak_drawdown_pct, collapse, win
+        )
+    cap_elapsed = data_end is not None and data_end >= cap_end
+    if cap_elapsed and forward_evidence_sufficient(
+        [ts for ts, _ in rows],
+        start=decision_ts,
+        window=cap_end - decision_ts,
+    ):
+        if peak_gain_pct >= ignition_pct:
+            # A qualifying rise reached the cap still unconfirmed: the
+            # episode is unresolved at the censoring boundary (fixtures
+            # Fixture 3), not a resolved event and never a zero.
+            return EventOutcome(False, "cap_unresolved", None, None, None, False, False)
+        return EventOutcome(
+            True, None, peak_gain_pct, time_to_peak_hours, post_peak_drawdown_pct, collapse, win
+        )
+    return EventOutcome(False, "window_not_elapsed", None, None, None, False, False)
+
+
+def _asset_data_end(session: Session, *, asset_id: int) -> datetime | None:
+    """The last snapshot timestamp available for the asset, across its pairs.
+
+    The censoring boundary for a backtest case is the end of the recorded
+    path: a decision whose cap extends past this was never fully observed.
+    """
+    pair_ids = session.scalars(
+        select(models.Pair.id).where(models.Pair.base_asset_id == asset_id)
+    ).all()
+    if not pair_ids:
+        return None
+    latest = session.scalar(
+        select(models.MarketSnapshot.ts)
+        .where(models.MarketSnapshot.pair_id.in_(pair_ids))
+        .order_by(models.MarketSnapshot.ts.desc())
+        .limit(1)
+    )
+    return ensure_utc(latest) if latest is not None else None
 
 
 def _git_sha() -> str | None:
@@ -259,7 +387,13 @@ class BacktestRunner:
             cutoff_end=end,
             config_json={
                 "top_k": config.top_k,
-                "forward_hours": config.forward_hours,
+                # Event-based grading: decisions are graded by the event
+                # that followed them over event_cap_hours. "forward_hours"
+                # is kept as a provenance alias of the cap so runs stay
+                # comparable with the legacy windowed runs' recorded key.
+                "grading": "event",
+                "event_cap_hours": config.event_cap_hours,
+                "forward_hours": config.event_cap_hours,
                 "min_forward_return_pct": config.min_forward_return_pct,
                 "collapse_return_pct": config.collapse_return_pct,
                 "feature_source": config.feature_source,
@@ -273,14 +407,20 @@ class BacktestRunner:
 
         returns: list[float] = []
         drawdowns: list[float] = []
+        peak_gains: list[float] = []
+        times_to_peak_hours: list[float] = []
+        post_peak_drawdowns: list[float] = []
         ignition_lead_minutes: list[float] = []
         collapse_warning_lead_minutes: list[float] = []
         collapses = 0
         flagged = 0
         selected = 0
+        resolved = 0
+        censored = 0
         useful = 0
         scam_avoided = 0
         total_decisions = 0
+        data_end_cache: dict[int, datetime | None] = {}
         # Snapshot the lake reconstruction cache before the walk-forward so the
         # run can report how many DuckDB queries the (asset, hour) cache saved
         # (replay runs over a warm cache hit instead of re-querying DuckDB).
@@ -333,25 +473,50 @@ class BacktestRunner:
                 entry = _latest_price_at(
                     session, asset_id=candidate.asset_id, decision_ts=decision_ts
                 )
-                future = _future_prices(
-                    session,
-                    asset_id=candidate.asset_id,
-                    start_ts=decision_ts,
-                    end_ts=decision_ts + timedelta(hours=config.forward_hours),
-                )
-                if not entry or not future:
-                    continue
-                final_return = (future[-1] / entry - 1.0) * 100.0
-                min_return = (min(future) / entry - 1.0) * 100.0
-                returns.append(final_return)
-                drawdowns.append(min_return)
-                flagged += 1
+                cap_end = decision_ts + timedelta(hours=config.event_cap_hours)
                 future_rows = _future_rows(
                     session,
                     asset_id=candidate.asset_id,
                     start_ts=decision_ts,
-                    end_ts=decision_ts + timedelta(hours=config.forward_hours),
+                    end_ts=cap_end,
                 )
+                if not entry or not future_rows:
+                    # No forward path at all: unresolved, counted as
+                    # censored — never silently dropped, never a loss.
+                    censored += 1
+                    continue
+                if candidate.asset_id not in data_end_cache:
+                    data_end_cache[candidate.asset_id] = _asset_data_end(
+                        session, asset_id=candidate.asset_id
+                    )
+                outcome = grade_event_outcome(
+                    future_rows,
+                    decision_ts=decision_ts,
+                    entry=entry,
+                    cap_end=cap_end,
+                    data_end=data_end_cache[candidate.asset_id],
+                    settings=self.settings,
+                    win_threshold_pct=config.min_forward_return_pct,
+                    collapse_threshold_pct=config.collapse_return_pct,
+                )
+                if not outcome.resolved:
+                    # Censored: excluded from every rate's denominator,
+                    # but always counted (censored_cases / censored_rate).
+                    censored += 1
+                    continue
+                resolved += 1
+                flagged += 1
+                assert outcome.peak_gain_pct is not None
+                assert outcome.time_to_peak_hours is not None
+                assert outcome.post_peak_drawdown_pct is not None
+                peak_gains.append(outcome.peak_gain_pct)
+                if outcome.peak_gain_pct >= self.settings.forecast_ignition_threshold * 100.0:
+                    times_to_peak_hours.append(outcome.time_to_peak_hours)
+                    post_peak_drawdowns.append(outcome.post_peak_drawdown_pct)
+                final_return = (future_rows[-1][1] / entry - 1.0) * 100.0
+                min_return = (min(price for _, price in future_rows) / entry - 1.0) * 100.0
+                returns.append(final_return)
+                drawdowns.append(min_return)
                 pump_lead = _lead_time_minutes(
                     future_rows,
                     decision_ts,
@@ -365,27 +530,41 @@ class BacktestRunner:
                 )
                 if collapse_lead is not None:
                     collapse_warning_lead_minutes.append(collapse_lead)
-                if final_return >= config.min_forward_return_pct:
+                if outcome.win:
                     useful += 1
-                if min_return <= config.collapse_return_pct:
+                if outcome.collapse:
                     collapses += 1
                 if candidate.risk_band in {"GREEN", "YELLOW"}:
                     scam_avoided += 1
 
+        # All rates are computed over RESOLVED cases only. Censored cases
+        # are reported as their own count/share and enter no denominator —
+        # the legacy runner divided by every selected candidate, which
+        # graded still-unfolding events as failures.
         metrics = {
-            "precision_at_10": useful / selected if selected else 0.0,
+            "precision_at_10": useful / resolved if resolved else 0.0,
             "median_forward_return": median(returns) if returns else 0.0,
+            "median_peak_gain_pct": median(peak_gains) if peak_gains else 0.0,
+            "median_time_to_peak_hours": (
+                median(times_to_peak_hours) if times_to_peak_hours else 0.0
+            ),
+            "median_post_peak_drawdown_pct": (
+                median(post_peak_drawdowns) if post_peak_drawdowns else 0.0
+            ),
             "max_drawdown_after_alert": min(drawdowns) if drawdowns else 0.0,
-            "collapse_rate": collapses / selected if selected else 0.0,
-            "scam_avoidance_rate": scam_avoided / selected if selected else 0.0,
+            "collapse_rate": collapses / resolved if resolved else 0.0,
+            "scam_avoidance_rate": scam_avoided / resolved if resolved else 0.0,
             "median_ignition_lead_minutes": (
                 median(ignition_lead_minutes) if ignition_lead_minutes else 0.0
             ),
             "median_collapse_warning_lead_minutes": (
                 median(collapse_warning_lead_minutes) if collapse_warning_lead_minutes else 0.0
             ),
-            "false_alarm_rate": (flagged - collapses) / flagged if flagged else 0.0,
-            "alerts_evaluated": float(selected),
+            "false_alarm_rate": (resolved - useful) / resolved if resolved else 0.0,
+            "alerts_evaluated": float(resolved),
+            "selected_cases": float(selected),
+            "censored_cases": float(censored),
+            "censored_rate": censored / selected if selected else 0.0,
             "decision_hours": float(total_decisions),
         }
         if lake_cache_before is not None:
@@ -429,9 +608,14 @@ def run_backtest(
     start: datetime,
     end: datetime | None = None,
     top_k: int = 10,
-    forward_hours: int = 24,
+    event_cap_hours: int = DEFAULT_EVENT_CAP_HOURS,
+    forward_hours: int | None = None,
     feature_source: str = "sql",
 ) -> models.BacktestRun:
+    # ``forward_hours`` is a deprecated alias kept for pre-event callers
+    # (the API payload still carries it); when given it sets the cap.
+    if forward_hours is not None:
+        event_cap_hours = forward_hours
     runner = BacktestRunner()
     return runner.run(
         session,
@@ -439,7 +623,7 @@ def run_backtest(
             start=start,
             end=end or utc_now(),
             top_k=top_k,
-            forward_hours=forward_hours,
+            event_cap_hours=event_cap_hours,
             feature_source=feature_source,
         ),
     )
@@ -452,7 +636,13 @@ def main() -> None:
     parser.add_argument("--start", required=True, help="ISO datetime, e.g. 2026-05-01T10:00:00Z")
     parser.add_argument("--end", help="ISO datetime (default: now)")
     parser.add_argument("--top-k", type=int, default=10)
-    parser.add_argument("--forward-hours", type=int, default=24)
+    parser.add_argument("--event-cap-hours", type=int, default=DEFAULT_EVENT_CAP_HOURS)
+    parser.add_argument(
+        "--forward-hours",
+        type=int,
+        default=None,
+        help="deprecated alias for --event-cap-hours",
+    )
     parser.add_argument(
         "--feature-source",
         choices=["sql", "lake"],
@@ -471,6 +661,7 @@ def main() -> None:
             start=start,
             end=end,
             top_k=args.top_k,
+            event_cap_hours=args.event_cap_hours,
             forward_hours=args.forward_hours,
             feature_source=args.feature_source,
         )

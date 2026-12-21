@@ -61,7 +61,7 @@ class ValidationReport:
     # They are withheld from every metric; the count makes the backlog visible.
     unresolved_outcomes: int = 0
     # Top-of-file label accounting (B4): confirmatory metrics are conditional
-    # on resolved v2_bounded rows; censored rows with censored_at set are
+    # on resolved v3_bounded rows; censored rows with censored_at set are
     # reported separately from the unresolved backlog.
     resolved: int = 0
     censored: int = 0
@@ -69,6 +69,22 @@ class ValidationReport:
     # confirmatory cells. This section carries their count and the explicit
     # "no confirmatory claim" text.
     retrospective_exploratory: dict[str, object] = field(default_factory=dict)
+    # Event-mission falsification block (validation-spec §6/§8, wired as
+    # STATUS GATES by amendment 2026-12-07): one row per F1–F6 bar
+    # (status, deciding values + CIs, denominator, numeric shortfall),
+    # the §6.2 declaration booleans, and the per-block denominator
+    # summaries. ``validation.status.event_validation_status`` reads
+    # these as the event mission's gate — beside the 24h entry/exit
+    # gates, never instead of them. Reports written before the wiring
+    # carry no block; the gate reads those as "unreported", not as a
+    # pass.
+    falsification: list[dict[str, object]] = field(default_factory=list)
+    event_entry_validated: bool = False
+    event_exit_validated: bool = False
+    event_better_than_v1_baseline: bool = False
+    event_declaration_note: str = ""
+    event_entry_summary: dict[str, object] = field(default_factory=dict)
+    event_exit_summary: dict[str, object] = field(default_factory=dict)
 
     def to_json(self) -> str:
         return json.dumps(
@@ -86,6 +102,13 @@ class ValidationReport:
                 "resolved": self.resolved,
                 "censored": self.censored,
                 "retrospective_exploratory": self.retrospective_exploratory,
+                "falsification": self.falsification,
+                "event_entry_validated": self.event_entry_validated,
+                "event_exit_validated": self.event_exit_validated,
+                "event_better_than_v1_baseline": self.event_better_than_v1_baseline,
+                "event_declaration_note": self.event_declaration_note,
+                "event_entry_summary": self.event_entry_summary,
+                "event_exit_summary": self.event_exit_summary,
             },
             indent=2,
             default=str,

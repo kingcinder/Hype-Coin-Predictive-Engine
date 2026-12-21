@@ -47,7 +47,11 @@ point-in-time rows. It does **not** build a parallel data path.
   `lifecycle_phase_at_eval`, `price_change_pct`.
 - **Labels** (`labels` table): point-in-time ignition/collapse labels produced
   by `forecast/labels.py` (numeric definitions: peak ≥ +20% → ignition; trough
-  ≤ −70% → collapse, within `forecast_forward_hours`).
+  ≤ −70% → collapse). Each label resolves on *event completion* — the peak
+  and trough over the forward path to confirmation, or censoring at the
+  1008h cap — not within a fixed `forecast_forward_hours` window; the
+  event timescale runs 45 minutes to 4–5 weeks, and unresolved points are
+  censored rather than labeled zero.
 - **Forecasts** (`forecasts` table): `p_collapse_24h`, `p_ignition_24h`,
   `expected_hours_to_peak/collapse`, `calibration_bucket`.
 - **Lifecycle** (`lifecycle_events`): terminal phases for censoring and

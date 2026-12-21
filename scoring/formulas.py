@@ -4,8 +4,10 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from common.config import get_settings
 from common.enums import RiskBand
-from risk_engine.rules import assess_risk
+from common.forecast_denomination import collapse_feature_key, collapse_feature_value
+from risk_engine.rules import assess_risk, band_from_collapse_probability
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -31,6 +33,51 @@ def score_liquidity(value: float) -> float:
 
 def inverse_score(value: float, *, max_bad: float) -> float:
     return clamp(100.0 * (1.0 - value / max_bad))
+
+
+# Event-based research priority (design doc 2026-12-02 §3): the lead-time
+# term maps the full event timescale [0.75h, cap] onto [100, 0].
+_EVENT_LEAD_MIN_HOURS = 0.75
+
+
+def research_priority_event(
+    p_event: float | None,
+    expected_peak_gain_pct: float | None,
+    expected_hours_to_peak: float | None,
+) -> float:
+    """Event-form research priority, same 0.45/0.30/0.25 weights as v1.
+
+    score = 0.45 * clamp(p_event * 100)
+          + 0.30 * clamp(expected_peak_gain_pct * 100)
+          + 0.25 * lead_score
+
+    The lead-time term is a **log-scale** map over the event timescale:
+    ``lead_score = 100 * (ln(cap) - ln(h)) / (ln(cap) - ln(0.75))`` with
+    ``h`` clamped to [0.75, cap] (cap = ``forecast_event_cap_hours``,
+    1008h). A 45-minute ignition (h = 0.75) scores 100 urgency; a 6-week
+    build (h = cap) scores 0 urgency but is still ranked by the p_event
+    and gain terms — it is not zeroed. The gain term uses the real
+    predicted peak gain, the magnitude the v1 formula only proxied with
+    the ignition probability.
+
+    None handling: a missing ``p_event`` scores 0.0 outright (no event
+    probability, no priority); a missing gain contributes a 0 gain term;
+    missing hours read as the cap, i.e. a 0 lead score.
+    """
+    if p_event is None:
+        return 0.0
+    cap = float(getattr(get_settings(), "forecast_event_cap_hours", 1008) or 1008)
+    if expected_hours_to_peak is None:
+        h = cap
+    else:
+        h = clamp(float(expected_hours_to_peak), _EVENT_LEAD_MIN_HOURS, cap)
+    lead_score = (
+        100.0 * (math.log(cap) - math.log(h)) / (math.log(cap) - math.log(_EVENT_LEAD_MIN_HOURS))
+    )
+    gain_term = (
+        0.0 if expected_peak_gain_pct is None else clamp(float(expected_peak_gain_pct) * 100.0)
+    )
+    return clamp(0.45 * clamp(float(p_event) * 100.0) + 0.30 * gain_term + 0.25 * lead_score)
 
 
 # Band → survival confidence now comes from scoring/band_calibration.py, which
@@ -59,6 +106,15 @@ class ScoreResult:
     confidence_source: str = "fallback"
 
 
+_BAND_SEVERITY: dict[RiskBand, int] = {
+    RiskBand.GREEN: 0,
+    RiskBand.YELLOW: 1,
+    RiskBand.ORANGE: 2,
+    RiskBand.RED: 3,
+    RiskBand.BLACK: 4,
+}
+
+
 def compute_scores(
     features: dict[str, float],
     missing_features: list[str] | None = None,
@@ -76,6 +132,33 @@ def compute_scores(
     _missing = set(missing_features)
     _assess_features = {k: v for k, v in features.items() if k not in _missing}
     risk_assessment = assess_risk(_assess_features, session=session)
+
+    # Ticket 1 step 4 (M2): the ML band floors the final band. Inside
+    # assess_risk a RED-band collapse probability contributes at most +20
+    # points, so a structurally clean token with a 60% modeled collapse
+    # probability scored 20 and stayed GREEN. A RED-band probability must
+    # not coexist with a GREEN verdict: the final band is the more severe
+    # of the rule band and the band the collapse probability maps to. The
+    # floor only raises; a missing probability applies no floor. The rule
+    # score itself is unchanged (exit_risk keeps using it as a component,
+    # as documented below; research_priority no longer reads it — Task 10).
+    final_band = risk_assessment.band
+    risk_reasons = list(risk_assessment.reasons)
+    # Denomination-aware (S19): the event-denominated feature supersedes
+    # the legacy 24h one; the floor applies to whichever the factory
+    # actually sourced, and the reason names the event horizon when the
+    # probability is event-denominated instead of implying a 24h window.
+    _floor_collapse, _floor_denomination = collapse_feature_value(_assess_features)
+    if _floor_collapse is not None:
+        _p_collapse = float(_floor_collapse)
+        ml_band = band_from_collapse_probability(_p_collapse, session=session)
+        if _BAND_SEVERITY[ml_band] > _BAND_SEVERITY[final_band]:
+            final_band = ml_band
+            _basis = " (event horizon)" if _floor_denomination == "event" else ""
+            risk_reasons.append(
+                "Band floored by forecast model: "
+                f"{_p_collapse:.0%} collapse probability{_basis} maps to {ml_band.value}"
+            )
     # E1: the honest coverage set is the union of factory-flagged missing
     # features and the inputs that silently hit their rule-engine default
     # (e.g. collapse_probability_24h after mask_unreliable_forecast pops it).
@@ -104,7 +187,10 @@ def compute_scores(
     withdrawal_signal = features.get("liquidity_withdrawal_signal", 0.0)
     lp_removal_signal = features.get("lp_removal_signal", 0.0)
     recidivism = features.get("recidivism_score", 0.0)
-    collapse_probability = features.get("collapse_probability_24h", 0.0)
+    # Denomination-aware (S19): prefer the event-denominated collapse
+    # feature; fall back to the legacy 24h feature, then to 0.0.
+    _collapse_value, collapse_denomination = collapse_feature_value(features)
+    collapse_probability = _collapse_value if _collapse_value is not None else 0.0
     lifecycle_phase = features.get("lifecycle_phase", 1.0)
     catalyst_proximity = features.get("catalyst_proximity_hours", 168.0)
     cluster_growth = features.get("narrative_cluster_growth_7d", 0.0)
@@ -171,7 +257,7 @@ def compute_scores(
     # Phase-conditioned calibration (v4, 2026-11-20): when a phase map is
     # installed, confidence is the calibrated survival probability for the
     # (risk band, lifecycle phase at score time) cell, fit out-of-sample on
-    # the v2_bounded reference set. Evidence completeness (availability,
+    # the v3_bounded reference set. Evidence completeness (availability,
     # coverage, flags, data-layer uncertainty) is not a survival signal and
     # no longer erodes confidence — it is reported as uncertainty instead.
     # Without a phase map (or a missing lifecycle_phase feature), the
@@ -179,24 +265,24 @@ def compute_scores(
     phase_map = phase_confidence_map()
     phase_rank: int | None = None
     if phase_map is not None:
-        phase_feature = features.get("lifecycle_phase")
-        if phase_feature is not None:
-            try:
-                phase_rank = int(phase_feature)
-            except (TypeError, ValueError, OverflowError):
-                phase_rank = None
+        try:
+            phase_value = features.get("lifecycle_phase")
+            phase_rank = int(float(phase_value)) if phase_value is not None else None
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: a non-finite phase (inf) must fall back to the
+            # band map, not crash compute_scores.
+            phase_rank = None
     phase_calibrated = phase_map is not None and phase_rank is not None
     if phase_map is not None and phase_rank is not None:
         raw_confidence = phase_map.get(
-            (risk_assessment.band, phase_rank),
-            band_confidence_map().get(risk_assessment.band, 50.0),
+            (final_band, phase_rank),
+            band_confidence_map().get(final_band, 50.0),
         )
         confidence_source = "phase-calibrated"
     else:
-        raw_confidence = band_confidence_map().get(risk_assessment.band, 50.0)
+        raw_confidence = band_confidence_map().get(final_band, 50.0)
     confidence = clamp(raw_confidence)
     if session is not None:
-        from common.config import get_settings
         from risk_engine.calibrator import get_active_confidence_calibration
         from risk_engine.confidence_calibration import apply_isotonic_map
 
@@ -210,7 +296,7 @@ def compute_scores(
     # Risk calibration (v6, 2026-11-20): when the phase map drives
     # confidence, the risk score is the calibrated collapse probability —
     # the complement of the calibrated survival probability — fit
-    # out-of-sample on the v2_bounded reference set. The raw rule-engine
+    # out-of-sample on the v3_bounded reference set. The raw rule-engine
     # score is badly calibrated as a collapse probability (mean
     # |risk/100 - collapsed| = 0.5026 on the v5 eval set; within-phase it
     # is inverted — lower risk, higher collapse in phase 1), and its
@@ -218,9 +304,9 @@ def compute_scores(
     # (mean error 0.7085 out-of-sample on the same partition), so the
     # phase-conditioned rate is the calibration. Without a phase map the
     # raw rule score is kept (no invented numbers).
-    # risk_assessment.score still feeds exit_risk / research_priority:
-    # those are composites that use the raw rule score as one component,
-    # not collapse probabilities.
+    # risk_assessment.score still feeds exit_risk: that composite uses
+    # the raw rule score as one component, not a collapse probability.
+    # research_priority no longer reads it (Task 10 entry reframe).
     if phase_calibrated:
         risk_value = clamp(100.0 - confidence)
     else:
@@ -271,16 +357,48 @@ def compute_scores(
         / 1.90
     )
 
-    research_priority = clamp(
-        hype * (confidence / 100.0) * (liquidity_access / 100.0)
-        - risk_assessment.score * 0.35
-        - manipulation * 0.20
-        - uncertainty * 0.10
-        - 0.15 * clamp(collapse_probability * 100.0)
-        + 0.05 * clamp(prelaunch_priority)
+    # research_priority is an ENTRY ranking (Task 10, spec §3/§8): how
+    # attractive this coin is to enter, judged on ignition probability,
+    # expected gain, and lead time to the peak. Collapse probability is
+    # deliberately NOT an input — a coin likely to moon and then die is
+    # the mission's exact target; collapse risk belongs to position
+    # management and stays in exit_risk above, whose formula (including
+    # its collapse term) is unchanged. The pre-reframe formula
+    # subtracted collapse / rule risk / manipulation / uncertainty and
+    # zeroed BLACK-band assets outright, ranking the best trades last.
+    #
+    # Inputs: the persisted forecast's p_ignition_24h when the feature
+    # dict carries it, else the factory's ignition_signal feature (the
+    # scoring engine does not pass the forecast keys through today).
+    # expected_gain_pct := p_ignition until the entry model predicts
+    # gain magnitude directly — ignition probability carries both terms,
+    # weighted once each (0.45 + 0.30). A missing expected_hours_to_peak
+    # earns no lead-time credit: it reads as a full forward window away.
+    _settings = get_settings()
+    p_ignition = float(features.get("p_ignition_24h", ignition))
+    expected_gain_pct = p_ignition
+    expected_hours_to_peak = float(
+        features.get("expected_hours_to_peak", float(_settings.forecast_forward_hours))
     )
-    if risk_assessment.band == RiskBand.BLACK:
-        research_priority = 0.0
+    # Event-form delegation (design doc 2026-12-02 §3): when the feature
+    # dict carries BOTH event keys with values, the priority is the event
+    # form — real predicted peak gain and the log-scale lead map over the
+    # event cap instead of the 24h window. Without event keys the v1
+    # expression below is unchanged, byte for byte.
+    if features.get("p_event") is not None and features.get("expected_peak_gain_pct") is not None:
+        research_priority = research_priority_event(
+            float(features["p_event"]),
+            float(features["expected_peak_gain_pct"]),
+            features.get("expected_hours_to_peak"),
+        )
+    else:
+        entry_score = clamp(
+            0.45 * clamp(p_ignition * 100.0)
+            + 0.30 * clamp(expected_gain_pct * 100.0)
+            + 0.25
+            * clamp(100.0 - expected_hours_to_peak * (100.0 / _settings.forecast_forward_hours))
+        )
+        research_priority = entry_score  # no band zeroing, no collapse subtraction
 
     drivers = {
         "momentum": momentum,
@@ -292,10 +410,14 @@ def compute_scores(
         "holder_quality": holder_quality,
         "venue_agreement": venue_agreement,
         "ignition_signal": clamp(ignition * 100.0),
+        "p_ignition_24h": clamp(p_ignition * 100.0),
+        "expected_hours_to_peak": expected_hours_to_peak,
         "liquidity_withdrawal_signal": clamp(withdrawal_signal * 100.0),
         "lp_removal_signal": clamp(lp_removal_signal * 100.0),
         "recidivism": recidivism,
-        "collapse_probability_24h": clamp(collapse_probability * 100.0),
+        # The component is reported under the key matching the
+        # denomination it was actually sourced from (S19).
+        collapse_feature_key(collapse_denomination): clamp(collapse_probability * 100.0),
         "catalyst_proximity_hours": catalyst_proximity,
         "narrative_cluster_growth_7d": clamp(cluster_growth * 10.0),
         "shill_channel_diversity": channel_diversity,
@@ -318,9 +440,9 @@ def compute_scores(
         catalyst=round(catalyst, 4),
         exit_risk=round(exit_risk, 4),
         research_priority=round(research_priority, 4),
-        risk_band=risk_assessment.band,
+        risk_band=final_band,
         confidence_source=confidence_source,
         drivers=drivers,
-        risk_reasons=risk_assessment.reasons,
+        risk_reasons=risk_reasons,
         missing_features=all_missing,
     )

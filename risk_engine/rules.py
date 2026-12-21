@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from common.config import get_settings
 from common.enums import RiskBand
+from common.forecast_denomination import collapse_feature_value
 from common.time import utc_now
 from storage import models
 from storage.repository import record_health
@@ -68,12 +69,26 @@ def mask_unreliable_forecast(session, features: dict[str, float]) -> tuple[dict[
     if not red:
         return features, False
     masked = dict(features)
+    # Both denominations of the collapse forecast are masked (S19): the
+    # event-denominated feature must not leak past a red calibration any
+    # more than the legacy 24h one may.
     masked.pop("collapse_probability_24h", None)
+    masked.pop("collapse_probability_event", None)
+    # The event-form scoring inputs come from the same forecast rows: a
+    # masked (uncalibrated) forecast must not drive the research_priority
+    # event-form delegation either — with the keys gone, compute_scores
+    # falls back to the v1 expression.
+    masked.pop("p_event", None)
+    masked.pop("expected_peak_gain_pct", None)
+    masked.pop("expected_hours_to_peak", None)
     record_health(
         session,
         component="risk_forecast_fallback",
         state="yellow",
-        message="collapse_probability_24h masked while forecast_calibration is red",
+        message=(
+            "collapse_probability_24h/collapse_probability_event and the "
+            "event-form scoring inputs masked while forecast_calibration is red"
+        ),
         ts=utc_now(),
     )
     return masked, True
@@ -211,8 +226,18 @@ def assess_risk(
     withdrawal_signal = _feature(features, "liquidity_withdrawal_signal", defaulted=defaulted)
     lp_removal_signal = _feature(features, "lp_removal_signal", defaulted=defaulted)
     recidivism = _feature(features, "recidivism_score", defaulted=defaulted)
-    collapse_probability = _feature(features, "collapse_probability_24h", defaulted=defaulted)
+    # Denomination-aware (S19): the event-denominated feature supersedes
+    # the legacy 24h one. Missing-reporting continuity: when neither is
+    # usable, the legacy key is what lands in ``defaulted``, as before.
+    _collapse_value, collapse_denomination = collapse_feature_value(features)
+    if _collapse_value is None:
+        defaulted.add("collapse_probability_24h")
+        collapse_probability = 0.0
+        collapse_denomination = "24h"
+    else:
+        collapse_probability = _collapse_value
     lifecycle_phase = _feature(features, "lifecycle_phase", 1.0, defaulted=defaulted)
+    drawdown = _feature(features, "drawdown_from_24h_peak", defaulted=defaulted)
 
     for feature_name, points, reason in _SOLANA_SAFETY_RULES:
         # FeatureFactory owns applicability and missing tracking for these
@@ -303,19 +328,36 @@ def assess_risk(
     # engine and the ML band mapping fully consistent instead of diverging on
     # a hardcoded threshold that matched no band boundary.
     collapse_band = band_from_collapse_probability(collapse_probability, session=session)
+    # The reason text carries the probability's denomination (S19): an
+    # event-denominated probability is not "within 24h".
+    horizon_phrase = "over the event horizon" if collapse_denomination == "event" else "within 24h"
     if collapse_band.value in (RiskBand.RED.value, RiskBand.BLACK.value):
         pts = _apply_reason_weights(20.0, "Collapse probability", reason_weights)
         risk_points += pts
         reasons.append(
-            f"Forecast model assigns {collapse_probability:.0%} collapse probability within 24h"
+            f"Forecast model assigns {collapse_probability:.0%} collapse probability "
+            f"{horizon_phrase}"
         )
     elif collapse_band.value == RiskBand.ORANGE.value:
         pts = _apply_reason_weights(10.0, "Collapse probability", reason_weights)
         risk_points += pts
         reasons.append(
             "Forecast model assigns elevated "
-            f"{collapse_probability:.0%} collapse probability within 24h"
+            f"{collapse_probability:.0%} collapse probability {horizon_phrase}"
         )
+
+    # Ticket 1 step 3 (M4): price action itself is a risk input. A token
+    # down hard from its 24h peak is collapsing by any trading definition
+    # even when reported liquidity is intact and no lifecycle or
+    # withdrawal event has fired yet.
+    if drawdown >= 0.50:
+        pts = _apply_reason_weights(25.0, "Price drawdown from 24h peak", reason_weights)
+        risk_points += pts
+        reasons.append(f"Price down {drawdown:.0%} from its 24h peak")
+    elif drawdown >= 0.25:
+        pts = _apply_reason_weights(10.0, "Price drawdown from 24h peak", reason_weights)
+        risk_points += pts
+        reasons.append(f"Price down {drawdown:.0%} from its 24h peak")
 
     if concentration >= 0.90:
         hard_reject = True

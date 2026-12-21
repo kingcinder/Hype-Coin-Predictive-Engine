@@ -93,6 +93,7 @@ LAKE_FEATURE_NAMES: tuple[str, ...] = (
     "spread_estimate",
     "volatility",
     "venue_agreement",
+    "drawdown_from_24h_peak",
     "holder_count",
     "holder_growth",
     "top_holder_concentration",
@@ -936,12 +937,12 @@ class LakeFeatureFactory:
             observed_at = ensure_utc(record["observed_at"])
             ts = ensure_utc(record["ts"])
             source_id = int(record["source_id"]) if record["source_id"] is not None else 0
-            pool_created_at = _parse_iso(record["pool_created_at"])
+            row_pair_created_at = _parse_iso(record["pool_created_at"])
             market_rows, liquidity_rows, pair_created = out[address]
-            if pool_created_at is not None and (
-                pair_created is None or pool_created_at < pair_created
+            if row_pair_created_at is not None and (
+                pair_created is None or row_pair_created_at < pair_created
             ):
-                pair_created = pool_created_at
+                pair_created = row_pair_created_at
             pair_address = str(record["pair_address"])
             market_rows.append(
                 SimpleNamespace(

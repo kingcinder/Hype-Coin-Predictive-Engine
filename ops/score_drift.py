@@ -80,6 +80,7 @@ from sqlalchemy.orm import Session
 
 from common.config import Settings, get_settings
 from common.enums import AlertState
+from common.forecast_denomination import COLLAPSE_FEATURE_KEYS, collapse_feature_value
 from common.logging import get_logger
 from common.time import ensure_utc, utc_now
 from risk_engine.rules import mask_unreliable_forecast
@@ -297,7 +298,9 @@ def forecast_masked(session: Session) -> bool:
     calibration would append one ``risk_forecast_fallback`` health row per
     sampled token.
     """
-    _, masked = mask_unreliable_forecast(session, {"collapse_probability_24h": 0.0})
+    _, masked = mask_unreliable_forecast(
+        session, {"collapse_probability_24h": 0.0, "collapse_probability_event": 0.0}
+    )
     return masked
 
 
@@ -328,9 +331,11 @@ def engine_score(
     """
     feat = features
     if masked:
-        feat = {k: v for k, v in features.items() if k != "collapse_probability_24h"}
+        # Masking removes BOTH denominations of the collapse forecast (S19).
+        feat = {k: v for k, v in features.items() if k not in COLLAPSE_FEATURE_KEYS}
     rule = compute_scores(feat, missing, session=session)
-    ml_score = feat.get("collapse_probability_24h")
+    # Denomination-aware (S19): prefer the event-denominated feature.
+    ml_score, _ml_denomination = collapse_feature_value(feat)
     h_score = feat.get("ignition_signal")
     try:
         blended = ensemble_engine.blend(
