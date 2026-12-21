@@ -157,16 +157,20 @@ class IngestionService:
     def __init__(self) -> None:
         self.settings = get_settings()
         self._first_buy_stats: dict[str, int] = {}
+        # Per-chain fetch counts are not int counters, so they live outside
+        # _first_buy_stats (dict[str, int]); mixing them in broke the mypy
+        # gate and risked dict+int crashes in the counter-merge loops.
+        self._first_buy_pools_by_chain: dict[str, int] = {}
         self._reset_first_buy_stats()
 
     def _reset_first_buy_stats(self) -> None:
         self._first_buy_provider_backoff = False
+        # Fetches per chain this scan. The cap is per chain, not global:
+        # a global cap is consumed in processing order, so the first chain
+        # (Solana) took every slot and EVM pools were never fetched.
+        self._first_buy_pools_by_chain = {}
         self._first_buy_stats = {
             "pools": 0,
-            # Fetches per chain this scan. The cap is per chain, not global:
-            # a global cap is consumed in processing order, so the first chain
-            # (Solana) took every slot and EVM pools were never fetched.
-            "pools_by_chain": {},
             "budget_skipped": 0,
             "backoff_skipped": 0,
             "gecko_failures": 0,
@@ -1532,7 +1536,7 @@ class IngestionService:
         if gecko_backed_off and not is_evm:
             self._first_buy_stats["backoff_skipped"] += 1
             return [], False
-        if self._first_buy_stats["pools_by_chain"].get(normalized.chain_slug, 0) >= (
+        if self._first_buy_pools_by_chain.get(normalized.chain_slug, 0) >= (
             self.settings.first_buy_trade_max_pools_per_scan
         ):
             # Cap provider traffic per chain per scan: first-buy telemetry is
@@ -1541,8 +1545,8 @@ class IngestionService:
             # starve the others of fetch slots.
             self._first_buy_stats["budget_skipped"] += 1
             return [], False
-        self._first_buy_stats["pools_by_chain"][normalized.chain_slug] = (
-            self._first_buy_stats["pools_by_chain"].get(normalized.chain_slug, 0) + 1
+        self._first_buy_pools_by_chain[normalized.chain_slug] = (
+            self._first_buy_pools_by_chain.get(normalized.chain_slug, 0) + 1
         )
         self._first_buy_stats["pools"] += 1
         client = GeckoTerminalClient()
@@ -1783,6 +1787,7 @@ class IngestionService:
         else:
             state = "red"
         message = " ".join(f"{key}={value}" for key, value in stats.items())
+        message += f" pools_by_chain={self._first_buy_pools_by_chain}"
         backoff_reasons: list[str] = []
         if rate_limit_failures:
             backoff_reasons.append("rate limited")

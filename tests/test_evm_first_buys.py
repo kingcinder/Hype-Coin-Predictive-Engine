@@ -83,7 +83,7 @@ def test_first_buy_trade_budget_is_per_chain(monkeypatch) -> None:
 
     assert calls == ["PoolSol1", "PoolSol2", "PoolBase1"]
     assert service._first_buy_stats["pools"] == 3
-    assert service._first_buy_stats["pools_by_chain"] == {"solana": 2, "base": 1}
+    assert service._first_buy_pools_by_chain == {"solana": 2, "base": 1}
     assert service._first_buy_stats["budget_skipped"] == 1
 
 
@@ -201,7 +201,7 @@ def test_evm_pool_gets_first_buy_fetch_before_rate_limit(session, monkeypatch) -
         ("solana", "PoolSol2"),
         ("base", "0xBasePool20000000000000000000000000000002"),
     ]
-    assert service._first_buy_stats["pools_by_chain"]["base"] == 2
+    assert service._first_buy_pools_by_chain["base"] == 2
     assert service._first_buy_stats["rate_limit_failures"] == 1
     assert service._first_buy_stats["backoff_skipped"] == 1  # PoolSol3
 
